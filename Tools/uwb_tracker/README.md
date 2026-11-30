@@ -99,6 +99,16 @@ EKF dự đoán với gia tốc làm đầu vào (100 Hz) → cập nhật bằn
 | `range_sigma_raw_m` | Nhiễu của khoảng cách thô (không qua lọc trên tag) dùng trong `--imu`, khoảng 0.3 |
 | `raw_median` | Lấy trung vị N khoảng cách thô gần nhất trước EKF (1 = tắt; thử trên log thật không giúp) |
 
+## Hình và bảng cho báo cáo (`report_figures.py`)
+
+```
+python report_figures.py
+```
+
+Tạo `report/fig1…fig9*.png` và `report/results.md` từ `walk_los.txt` và `pose.txt`, không cần phần cứng:
+quỹ đạo, sai số theo thời gian và CDF, mất UWB nhân tạo, sai số khoảng cách ở các góc, tác dụng của bộ lọc
+trên tag, liên kết vô tuyến, nhiễu và Δt của IMU, trôi khi tích phân thuần IMU, dead reckoning theo cạnh, HDOP.
+
 ## Đánh giá offline (`evaluate.py`)
 
 Phát lại một log qua cả hai bộ lọc (UWB-only và UWB+IMU) và so với quỹ đạo thật (đường gấp khúc theo mạch gạch):

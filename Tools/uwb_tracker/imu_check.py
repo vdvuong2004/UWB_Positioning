@@ -89,7 +89,7 @@ def load(path):
         start = int(np.where(np.diff(t) < -1.0)[0][-1]) + 1
         print(f"tag restarted in the log, using the last {len(t) - start} samples")
         t, a, w = t[start:], a[start:], w[start:]
-    return t - t[0], np.array(a), np.array(w)
+    return t - t[0], np.array(a), np.array(w), float(t[0])
 
 
 def segments(mask):
@@ -107,7 +107,8 @@ def segments(mask):
 
 
 def analyse(path, yaw0_deg):
-    t, a, w = load(path)
+    """Prints the checks; returns the samples, still segments and moves for report_figures.py."""
+    t, a, w, t0 = load(path)
     n = len(t)
     dt = np.diff(t)
     print(f"{path}: {n} IMU samples over {t[-1]:.1f} s")
@@ -140,6 +141,7 @@ def analyse(path, yaw0_deg):
     print(f"2. still segments (>= {MIN_STILL_S:.0f} s): {len(segs)}")
     print("   #   t(s)   len  |a| err  roll  pitch   gyro bias dps (x y z)   a_lin mean m/s2 (x y z)   std   ok")
     worst = 0.0
+    still_rows, move_rows = [], []
     for k, (s0, s1) in enumerate(segs):
         e = int(EDGE_S / 0.01)
         i0, i1 = s0 + e, max(s0 + e + 1, s1 - e)
@@ -152,6 +154,8 @@ def analyse(path, yaw0_deg):
         ls = np.linalg.norm(a_lin[i0:i1].std(axis=0))
         ok = np.linalg.norm(lm) < PASS_MPS2
         worst = max(worst, float(np.linalg.norm(lm)))
+        still_rows.append(dict(t=t[s0] + t0, dur=t[s1 - 1] - t[s0], i0=i0, i1=i1, mag_err=mag_err,
+                               gyro_bias=gb, a_lin=lm, a_std=a[i0:i1].std(axis=0), w_std=w[i0:i1].std(axis=0)))
         print(f"  {k + 1:2d} {t[s0]:6.1f} {t[s1 - 1] - t[s0]:5.1f}  {mag_err:+6.3f} {roll:+6.1f} {pitch:+6.1f}"
               f"   {gb[0]:+5.2f} {gb[1]:+5.2f} {gb[2]:+5.2f}         {lm[0]:+6.3f} {lm[1]:+6.3f} {lm[2]:+6.3f}"
               f"   {ls:5.3f}  {'OK' if ok else 'NO'}")
@@ -193,10 +197,13 @@ def analyse(path, yaw0_deg):
         v = v - np.outer((tt - tt[0]) / max(tt[-1] - tt[0], 1e-6), drift)
         p = np.cumsum(v * d[:, None], axis=0)
         dyaw = (euler[m1 - 1, 2] - euler[m0, 2] + 180) % 360 - 180
+        move_rows.append(dict(t0=tt[0] + t0, t1=tt[-1] + t0, dur=tt[-1] - tt[0], dxy=p[-1, :2].copy(),
+                              dist=math.hypot(*p[-1, :2]), v_drift=float(np.linalg.norm(drift[:2]))))
         print(f"  {k + 1:2d} {tt[0]:6.1f} {tt[-1] - tt[0]:5.1f}  {p[-1, 0]:+6.2f}  {p[-1, 1]:+6.2f}   {math.hypot(*p[-1, :2]):6.2f}"
               f"  {p[-1, 2]:+5.2f}   {dyaw:+7.1f} deg   {np.linalg.norm(drift[:2]):5.2f}")
     if moves:
         print("   dx/dy are in the start frame of the tag (yaw0 = 0: x = the tag's x axis at the start).")
+    return dict(t=t + t0, a=a, w=w, a_lin=a_lin, still=still, stills=still_rows, moves=move_rows)
 
 
 def main():
