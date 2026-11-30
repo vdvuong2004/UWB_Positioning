@@ -29,6 +29,7 @@ python uwb_tracker.py --port COM6                 chạy trực tiếp từ boar
 python uwb_tracker.py --port COM6 --log run.txt   vừa chạy vừa lưu dữ liệu
 python uwb_tracker.py --replay run.txt            phát lại một lần đo đã lưu
 python uwb_tracker.py --simulate                  tag giả lập, không cần phần cứng
+thêm --imu                                         ghép IMU vào Kalman (tag v3.4+, xem dưới)
 thêm --fps 20                                      giảm tốc độ vẽ nếu máy yếu (mặc định 30)
 ```
 
@@ -57,6 +58,59 @@ thêm --fps 20                                      giảm tốc độ vẽ nế
 - Khoảng cách lệch quá 3σ so với dự đoán thì bị loại (chống đo sai do vật cản / NLOS).
 - Bộ lọc được khởi tạo từ nghiệm least-squares đầu tiên. Nếu nhiều nghiệm sạch liên
   tiếp không khớp với bộ lọc (bộ lọc "mất dấu"), nó được khởi tạo lại.
+
+## Kiểm tra IMU trước khi ghép (`imu_check.py`)
+
+Làm theo thứ tự của giáo trình IMU: chưa đạt bước trừ trọng lực thì chưa tích phân, chưa ghép Kalman.
+
+```
+python imu_check.py --port COM6 --seconds 120 still.txt   ghi log từ tag rồi phân tích
+python imu_check.py run.txt                               phân tích log có sẵn (cả log của uwb_tracker --log)
+```
+
+- Thử tư thế: đặt tag nằm yên ~10 s trên từng mặt (6 mặt), di chuyển giữa các lần đặt.
+  Mỗi đoạn đứng yên phải có `a_lin` ≈ 0 (đạt khi < 0.05 m/s²). Cột `|a| err` là sai số hiệu chuẩn
+  6 mặt, không phụ thuộc bộ lọc tư thế.
+- Thử dịch chuyển: đứng yên 5 s, đẩy thẳng 1–2 m, đứng yên 5 s. Script tích phân hai lần
+  (vận tốc về 0 ở hai đầu) và in quãng đường để so với thước.
+- Phần timing in Δt thực tế của các dòng IMU (tag đọc IMU xen giữa các lần đo UWB nên có mẫu trễ).
+
+## Ghép IMU (`--imu`)
+
+Chuỗi xử lý của giáo trình, UWB thay cho GPS:
+IMU đã hiệu chuẩn → tư thế (bộ lọc bù gyro + trọng lực) → body sang world → trừ trọng lực →
+EKF dự đoán với gia tốc làm đầu vào (100 Hz) → cập nhật bằng khoảng cách UWB.
+
+- Trạng thái `[x, y, vx, vy, bx, by]`; `b` là bias gia tốc còn sót sau hiệu chuẩn (theo trục của tag).
+- Khoảng cách dùng giá trị `raw` rồi bù `scale·raw − bias_m` ngay trong script: median/IIR/dead band
+  trên tag gây trễ và nhiễu tương quan, trái với giả thiết của Kalman.
+- Khi IMU thấy tag đứng yên (gyro nhỏ, gia tốc đều và khớp trọng lực) thì cập nhật vận tốc = 0 (ZUPT),
+  nếu bộ lọc không phản đối; lúc đó cũng học thêm bias gyro còn sót.
+- Cần tag v3.4+ (`DIST ... t <ms>`), để khoảng cách và IMU cùng một đồng hồ.
+- Đường xám là EKF chỉ dùng UWB như trước, để so sánh.
+- MPU6050 không có từ kế nên yaw không có mốc tuyệt đối: `imu.yaw0_deg` là góc từ trục x của bản đồ
+  tới trục x của tag lúc bắt đầu, sau đó yaw đi theo gyro (sẽ trôi dần).
+
+| Tham số `imu` | Ý nghĩa |
+|---|---|
+| `yaw0_deg` | Hướng trục x của tag so với trục x bản đồ lúc khởi động (độ, ngược chiều kim đồng hồ) |
+| `accel_noise_mps2` | Nhiễu của gia tốc tuyến tính đưa vào dự đoán (cả sai số tư thế), khoảng 0.3–0.5 |
+| `bias_walk_mps2` | Tốc độ trôi của bias gia tốc, khoảng 0.02 |
+| `range_sigma_raw_m` | Nhiễu của khoảng cách thô (không qua lọc trên tag) dùng trong `--imu`, khoảng 0.3 |
+| `raw_median` | Lấy trung vị N khoảng cách thô gần nhất trước EKF (1 = tắt; thử trên log thật không giúp) |
+
+## Đánh giá offline (`evaluate.py`)
+
+Phát lại một log qua cả hai bộ lọc (UWB-only và UWB+IMU) và so với quỹ đạo thật (đường gấp khúc theo mạch gạch):
+sai số tới quỹ đạo, sai số 2D ở các góc dừng, và các lần cắt UWB nhân tạo (một anchor / tất cả).
+
+```
+python evaluate.py walk_los.txt --path "-0.6,-0.6 -3.6,-0.6 -3.6,0 -0.6,0 -0.6,-0.6" --plot run.png
+```
+
+Kết quả 2026-11-23 (walk_los, xe đẩy, có tầm nhìn thẳng, bias đã fit trên cùng log): UWB-only 12.2 cm,
+UWB+IMU 13.1 cm trung bình tới quỹ đạo; ở góc ~15 cm cả hai; UWB+IMU không khởi động lại lần nào (UWB-only 7).
+Chỉnh tham số fusion gần như không đổi kết quả: giới hạn nằm ở sai số khoảng cách UWB (bias, NLOS, anchor DWM1000).
 
 Xử lý trên tag (`uwb_tag` v3.0), mỗi khung cố định 25 ms (40 Hz):
 1. Đo cả 3 anchor. Gói trượt chỉ được thử lại khi khung còn đủ thời gian.
