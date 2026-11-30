@@ -3,7 +3,7 @@
 #include <math.h>
 #include <stdlib.h>
 
-#define APP_NAME "UWB TAG v3.3"
+#define APP_NAME "UWB TAG v3.5"
 /*
  * UWB tag (SS-TWR initiator): custom STM32F103RCT6 board + DWM3000.
  * Fixed frame (ROUND_PERIOD_MS, 25 ms = 40 Hz):
@@ -14,7 +14,9 @@
  *   5. dead band: the output moves only when d_filt leaves +-DEADBAND_M around it,
  *      so a tag standing still gives a steady value,
  *   6. print one line per anchor ranged in this frame:
- *        DIST <anchor id> <d_filt> m raw <d_raw>
+ *        DIST <anchor id> <d_filt> m raw <d_raw> t <t_ms>
+ *      t_ms = millis() when that range was measured, the clock of the IMU lines,
+ *      so the tracker can fuse ranges and IMU samples in time order.
  * TX power adapts per anchor (see PWR_LADDER); "PWR <id> <hex>" marks a change.
  * IMU (MPU6050 on I2C1, SCL PB6 / SDA PB7), read every IMU_PERIOD_MS between the
  * exchanges, calibrated (accel 6-face, gyro bias at start):
@@ -209,6 +211,7 @@ static bool print_dist = true;
 /* This frame's raw ranges. */
 static bool rng_ok[N_ANCHORS];
 static float rng_m[N_ANCHORS];
+static uint32_t rng_ms[N_ANCHORS];
 
 /* Frame stats, this stats window. */
 static uint16_t n_jump = 0, n_jump_reset = 0, n_overrun = 0, n_retry_skip = 0;
@@ -238,9 +241,11 @@ static uint16_t n_jump = 0, n_jump_reset = 0, n_overrun = 0, n_retry_skip = 0;
 #define IMU_CAL_SAMPLES 200
 #define IMU_CAL_MAX_STD_DPS 1.0f
 /* Accel a = (a_read - off) / scale, board B MPU, 6-face run 2026-11-18
- * (debug_imu 'a'): this MPU reads +0.46 g on Z with no acceleration. */
-static const float IMU_ACC_OFF[3] = {0.0249f, -0.0080f, 0.4571f};
-static const float IMU_ACC_SCALE[3] = {0.9802f, 0.9938f, 1.0076f};
+ * (debug_imu 'a'): this MPU reads +0.46 g on Z with no acceleration.
+ * X refit 2026-11-23 from the X faces of an imu_check pose log so |a| = 1 g with their
+ * tilt counted (the 6-face run took tilted X faces: |a| read 1.021 / 1.029 g). */
+static const float IMU_ACC_OFF[3] = {0.0287f, -0.0080f, 0.4571f};
+static const float IMU_ACC_SCALE[3] = {1.0048f, 0.9938f, 1.0076f};
 /* Stop reading after this many failures in a row ('g' re-inits). */
 #define IMU_MAX_FAILS 20
 /* The Wire library waits up to 100 ms (I2C_TIMEOUT_TICK, compiled into the core)
@@ -743,6 +748,7 @@ static bool range_one(uint8_t idx)
   st->rx_dbm_sum += last_rx_dbm;
   rng_ok[idx] = true;
   rng_m[idx] = (float)distance;
+  rng_ms[idx] = millis();
   uint32_t dt = micros() - t0;
   xchg_us_sum += dt;
   xchg_n++;
@@ -825,7 +831,8 @@ static void iir_frame(void)
       int len = snprintf(line, sizeof(line), "DIST %u ", ANCHORS[i].id);
       len += put_fixed(line + len, sizeof(line) - len, st->out);
       len += snprintf(line + len, sizeof(line) - len, " m raw ");
-      put_fixed(line + len, sizeof(line) - len, rng_m[i]);
+      len += put_fixed(line + len, sizeof(line) - len, rng_m[i]);
+      snprintf(line + len, sizeof(line) - len, " t %lu", (unsigned long)rng_ms[i]);
       say(line);
     }
   }

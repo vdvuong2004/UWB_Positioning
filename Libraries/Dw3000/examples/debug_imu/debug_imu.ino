@@ -2,7 +2,7 @@
 #include <Wire.h>
 #include <math.h>
 
-#define APP_NAME "DEBUG IMU v1.4"
+#define APP_NAME "DEBUG IMU v1.5"
 /*
  * IMU test: custom STM32F103RCT6 tag board + MPU6050 (or MPU6500/9250) on I2C1.
  *   MPU SCL -> PB6, MPU SDA -> PB7, VCC 3V3, GND, AD0 open/low = 0x68 (high = 0x69).
@@ -68,9 +68,10 @@ static bool print_raw = false;
 static float gyro_bias[3] = {0, 0, 0};
 /* Accel correction a = (a_read - off) / scale, per axis, from the 6-face calibration ('a').
  * Board B, 6-face run 2026-11-18: Z reads +1.46 / -0.54 g (+0.46 g offset, scale OK).
- * The X faces were ~12 deg tilted, so the X scale (0.98) may read ~2% low. */
-static float acc_off[3] = {0.0249f, -0.0080f, 0.4571f};
-static float acc_scale[3] = {0.9802f, 0.9938f, 1.0076f};
+ * X refit 2026-11-23 (imu_check pose log, |a| = 1 g with the face tilt counted): the
+ * tilted X faces of the 6-face run had left the X scale 2.5% low. */
+static float acc_off[3] = {0.0287f, -0.0080f, 0.4571f};
+static float acc_scale[3] = {1.0048f, 0.9938f, 1.0076f};
 
 /* Stats window. */
 static uint32_t win_start = 0;

@@ -67,7 +67,7 @@ Cấu hình board trong Arduino IDE:
    - Module DWM3000: `uwb_anchor_dw3000`
    - Module DWM1000: `uwb_anchor_dw1000`
 3. **Tag**: nạp `uwb_tag`. Khai báo các anchor trong bảng `ANCHORS[]` ở đầu sketch: ID và mức
-   công suất (`LVL_DW3000` hoặc `LVL_DW1000`). Log in `DIST <id> <mét> m raw <mét>` cho mỗi lần đo
+   công suất (`LVL_DW3000` hoặc `LVL_DW1000`). Log in `DIST <id> <mét> m raw <mét> t <ms>` cho mỗi lần đo
    và `IMU <t_ms> ax ay az gx gy gz` (g, °/s) 100 lần/giây. Lúc bật nguồn để tag nằm yên ~1 s
    để đo bias gyro.
 4. **Bản đồ**: điền tọa độ anchor vào `Tools/uwb_tracker/anchors.json`, đóng Serial Monitor rồi
