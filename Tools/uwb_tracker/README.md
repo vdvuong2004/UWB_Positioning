@@ -105,7 +105,8 @@ EKF dự đoán với gia tốc làm đầu vào (100 Hz) → cập nhật bằn
 python report_figures.py
 ```
 
-Tạo `report/fig1…fig9*.png` và `report/results.md` từ `walk_los.txt` và `pose.txt`, không cần phần cứng:
+Tạo `report/fig1…fig9*.png` và `report/results.md` từ `walk_los.txt` và `pose.txt` (bố trí anchor của hai log này
+nằm trong `anchors_walk.json`; `anchors.json` là bố trí đang dùng), không cần phần cứng:
 quỹ đạo, sai số theo thời gian và CDF, mất UWB nhân tạo, sai số khoảng cách ở các góc, tác dụng của bộ lọc
 trên tag, liên kết vô tuyến, nhiễu và Δt của IMU, trôi khi tích phân thuần IMU, dead reckoning theo cạnh, HDOP.
 
@@ -115,7 +116,7 @@ Phát lại một log qua cả hai bộ lọc (UWB-only và UWB+IMU) và so vớ
 sai số tới quỹ đạo, sai số 2D ở các góc dừng, và các lần cắt UWB nhân tạo (một anchor / tất cả).
 
 ```
-python evaluate.py walk_los.txt --path "-0.6,-0.6 -3.6,-0.6 -3.6,0 -0.6,0 -0.6,-0.6" --plot run.png
+python evaluate.py walk_los.txt --config anchors_walk.json --path "-0.6,-0.6 -3.6,-0.6 -3.6,0 -0.6,0 -0.6,-0.6" --plot run.png
 ```
 
 Kết quả 2026-11-23 (walk_los, xe đẩy, có tầm nhìn thẳng, bias đã fit trên cùng log): UWB-only 12.2 cm,
@@ -136,3 +137,23 @@ Tag v3.0 không còn EKF (dòng `POS`); vị trí do EKF trên máy tính tính.
 
 Mô phỏng (tag đi chậm ~0.3 m/s, nhiễu 0.12 m, 3% đo sai): sai số RMS của EKF khoảng
 0.18 m, của least-squares thô khoảng 0.33 m.
+
+## UWB + IMU 8 trạng thái (`uwb_tracker_fusion.py`)
+
+Bản thử nghiệm thứ hai của bộ lọc ghép, chạy độc lập với `uwb_tracker.py --imu`: tư thế bằng quaternion
+(`attitude_filter.py`), EKF 8 trạng thái `[x, y, vx, vy, d_yaw, b_ax, b_ay, b_gz]` (`uwb_imu_ekf.py`), tự căn hướng
+ban đầu, nới R cho khoảng cách NLOS, ZUPT. Tham số và bố trí anchor phòng lab nằm trong `anchors_lab.json`.
+
+```
+python uwb_tracker_fusion.py --port COM6 --config anchors_lab.json
+python uwb_tracker_fusion.py --replay lab_run1.txt --config anchors_lab.json
+python evaluate_filter.py                  mô phỏng, so sánh LS / EKF cũ / EKF mới / UWB+IMU
+```
+
+- Luôn chạy với `--config anchors_lab.json` (hoặc file có các khóa `gyro_z_sigma_radps`, `accel_sigma_mps2`, …):
+  với `anchors.json` script dùng tham số mặc định, và trên walk_los sai số trung bình là 21.5 cm thay vì 10.4 cm.
+- Khoảng cách được gắn thời điểm máy tính nhận dòng; script chưa dùng `t <ms>` của tag v3.4+ như `uwb_tracker.py --imu`.
+- Kết quả 2026-12-01 (walk_los phiên 3, bố trí `anchors_walk.json`, tham số `anchors_lab.json`): trung bình 10.4 cm,
+  RMS 13.7 cm, 95% 28.0 cm, lớn nhất 52 cm, 0 lần khởi động lại. Tham số được chỉnh trên chính log này nên kết quả lạc quan.
+  `lab_run1.txt` (tag v3.5, phòng lab, không có quỹ đạo thật): 2 phiên chạy hết, 0 lần khởi động lại.
+- `stm32_uwb_imu_ekf.hpp`: bản C++ (6 trạng thái, float) để chạy trên tag; chưa được đưa vào `uwb_tag`.

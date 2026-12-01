@@ -1,7 +1,7 @@
 # Kết quả thực nghiệm (tạo bởi report_figures.py)
 
 Log: `walk_los.txt` phiên 3 (198 s, xe đẩy theo hình chữ nhật mạch gạch 3.0 × 0.6 m, có tầm nhìn thẳng tới 3 anchor) và `pose.txt` (IMU, 11990 mẫu).
-Bias khoảng cách trong `anchors.json` (A1 0.17 m, A3 0.03 m) được fit trên chính log này, nên sai số dưới đây là sau hiệu chuẩn.
+Bias khoảng cách trong `anchors_walk.json` (A1 0.17 m, A3 0.03 m) được fit trên chính log này, nên sai số dưới đây là sau hiệu chuẩn.
 
 ## 1. Sai số định vị (khoảng cách tới quỹ đạo thật, cm)
 

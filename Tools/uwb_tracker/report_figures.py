@@ -95,7 +95,7 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # Windows console is cp1252
     os.makedirs(OUT, exist_ok=True)
-    anchors, range_sigma, accel_sigma, _, _, imu_cfg = U.load_config(os.path.join(HERE, "anchors.json"))
+    anchors, range_sigma, accel_sigma, _, _, imu_cfg = U.load_config(os.path.join(HERE, "anchors_walk.json"))
     sessions = E.load_sessions(WALK)
     k = int(np.argmax([len(s) for s in sessions]))
     events = sessions[k]
@@ -107,7 +107,7 @@ def main():
     say()
     say(f"Log: `walk_los.txt` phiên {k + 1} ({t_hi - t_lo:.0f} s, xe đẩy theo hình chữ nhật mạch gạch "
         f"3.0 × 0.6 m, có tầm nhìn thẳng tới 3 anchor) và `pose.txt` (IMU, {len(C.load(POSE)[0])} mẫu).")
-    say("Bias khoảng cách trong `anchors.json` (A1 0.17 m, A3 0.03 m) được fit trên chính log này, "
+    say("Bias khoảng cách trong `anchors_walk.json` (A1 0.17 m, A3 0.03 m) được fit trên chính log này, "
         "nên sai số dưới đây là sau hiệu chuẩn.")
     say()
 

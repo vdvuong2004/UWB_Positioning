@@ -1,0 +1,19 @@
+{
+  "_comment": "Bo tri anchor hien tai (copy tu E:/GitHub/UWB_Positioning/Tools/uwb_tracker/anchors.json). iir_alpha 0.1 giu IIR tren tag nhu tracker cua repo. gyro_z_sigma 0.002 (thay 0.015): giam troi yaw, mat tin hieu 5 s sai so 165 -> 67 cm tren walk_los.txt.",
+  "anchors": {
+    "1": {"name": "1: C (DWM3000)", "x": 4.7, "y": 4.8, "bias_m": 0.17, "scale": 1.0},
+    "2": {"name": "2: A (DWM1000)", "x": 0.0, "y": 0.0, "bias_m": 0.0, "scale": 1.0},
+    "3": {"name": "3: STM32 moi (DWM3000)", "x": 0.0, "y": 4.8, "bias_m": 0.03, "scale": 1.0}
+  },
+  "map_size_m": 8.0,
+  "use_raw_range": true,
+  "iir_alpha": 0.1,
+  "range_sigma_m": 0.12,
+  "accel_sigma_mps2": 0.45,
+  "accel_sigma_no_imu_mps2": 0.80,
+  "gyro_z_sigma_radps": 0.002,
+  "gyro_bias_rw_radps": 0.0005,
+  "accel_bias_rw_mps2": 0.0015,
+  "initial_yaw_deg": null,
+  "auto_align_yaw": true
+}
