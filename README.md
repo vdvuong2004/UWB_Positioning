@@ -25,6 +25,7 @@ Libraries/
       uwb_anchor_dw1000/       anchor dùng DWM1000
 Tools/uwb_tracker/             Python: Kalman (EKF) + bản đồ 2D (xem README trong đó)
 install_libraries.bat          liên kết 2 thư viện vào Arduino IDE
+DEVELOPMENT.md                 ghi chú kỹ thuật cho người tiếp quản (build, giao thức, lỗi phần cứng đã gặp)
 ```
 
 ## Phần cứng
@@ -67,7 +68,9 @@ Cấu hình board trong Arduino IDE:
    - Module DWM3000: `uwb_anchor_dw3000`
    - Module DWM1000: `uwb_anchor_dw1000`
 3. **Tag**: nạp `uwb_tag`. Khai báo các anchor trong bảng `ANCHORS[]` ở đầu sketch: ID và mức
-   công suất (`LVL_DW3000` hoặc `LVL_DW1000`). Log in `DIST <id> <mét> m raw <mét> t <ms>` cho mỗi lần đo
+   công suất (`LVL_DW3000` hoặc `LVL_DW1000`). Log in `DIST <id> <mét> m raw <mét> t <ms> rf <mét>` cho mỗi lần đo
+   (khoảng cách đã lọc, khoảng cách thô, thời điểm đo theo đồng hồ tag, khoảng cách thô tính theo lệch xung nhịp
+   của riêng lần trả lời đó để so sánh)
    và `IMU <t_ms> ax ay az gx gy gz` (g, °/s) 100 lần/giây. Lúc bật nguồn để tag nằm yên ~1 s
    để đo bias gyro.
 4. **Bản đồ**: điền tọa độ anchor vào `Tools/uwb_tracker/anchors.json`, đóng Serial Monitor rồi
@@ -77,7 +80,7 @@ Lệnh qua Serial Monitor:
 
 | Sketch | Lệnh |
 |---|---|
-| `uwb_tag` | `p` dừng/chạy, `z` xóa thống kê, `1`..`9` bật/tắt anchor theo ID, `d` / `i` bật/tắt dòng DIST / IMU, `g` khởi tạo lại IMU + đo bias gyro |
+| `uwb_tag` | `p` dừng/chạy, `z` xóa thống kê, `1`..`9` bật/tắt anchor theo ID, `f` chu kỳ vòng đo, `d` / `i` bật/tắt dòng DIST / IMU, `r` số lần thử, `k` bật/tắt làm mượt lệch xung nhịp, `g` khởi tạo lại IMU + đo bias gyro |
 | `debug_imu` | `a` hiệu chuẩn gia tốc 6 mặt, `c` bias gyro, `f` tần số in, `i` / `w` bật/tắt dòng IMU / số thô, `s` dò lại bus |
 | `uwb_anchor_dw3000` | `v` in từng lần trả lời, `z` xóa thống kê |
 | `uwb_anchor_dw1000` | `v`, `z`, `r` chạy lại kiểm tra board |
@@ -93,7 +96,8 @@ resp  41 88 | seq | CA DE | dst = tag    | src = anchor | E1 | poll_rx_ts | resp
 
 - Radio: kênh 5, preamble 128, PAC 8, code 9, **SFD IEEE 8 symbol** (để DWM1000 cùng giải mã được), 6.8 Mb/s, tắt STS.
 - Anchor chép `seq` của poll và trả lời đúng **3 ms** sau timestamp nhận poll. Tag mở RX sau 2 ms,
-  chờ tối đa 10 ms, rồi tính khoảng cách có bù lệch xung nhịp (`dwt_readclockoffset`).
+  chờ tối đa 4 ms, rồi tính khoảng cách có bù lệch xung nhịp (`dwt_readclockoffset`). Từ v3.6 lệch xung nhịp được
+  lọc thông thấp riêng cho từng anchor: mỗi 0.1 ppm sai lệch gây 4.5 cm sai số, giá trị đọc từng lần nhiễu ~0.25 ppm.
 - Tag ID mặc định là 100, anchor ID từ 1.
 - Đổi bất kỳ điều gì ở trên thì phải sửa cả `uwb_tag`, `uwb_anchor_dw3000` và `uwb_anchor_dw1000`.
 
