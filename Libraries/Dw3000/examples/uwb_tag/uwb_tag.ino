@@ -3,7 +3,7 @@
 #include <math.h>
 #include <stdlib.h>
 
-#define APP_NAME "UWB TAG v3.5"
+#define APP_NAME "UWB TAG v3.6"
 /*
  * UWB tag (SS-TWR initiator): custom STM32F103RCT6 board + DWM3000.
  * Fixed frame (ROUND_PERIOD_MS, 25 ms = 40 Hz):
@@ -14,9 +14,11 @@
  *   5. dead band: the output moves only when d_filt leaves +-DEADBAND_M around it,
  *      so a tag standing still gives a steady value,
  *   6. print one line per anchor ranged in this frame:
- *        DIST <anchor id> <d_filt> m raw <d_raw> t <t_ms>
+ *        DIST <anchor id> <d_filt> m raw <d_raw> t <t_ms> rf <d_frame>
  *      t_ms = millis() when that range was measured, the clock of the IMU lines,
  *      so the tracker can fuse ranges and IMU samples in time order.
+ *      d_raw uses the smoothed clock offset of that anchor (see CLK_ALPHA), d_frame the
+ *      offset read on this reply alone (before v3.6), for comparison.
  * TX power adapts per anchor (see PWR_LADDER); "PWR <id> <hex>" marks a change.
  * IMU (MPU6050 on I2C1, SCL PB6 / SDA PB7), read every IMU_PERIOD_MS between the
  * exchanges, calibrated (accel 6-face, gyro bias at start):
@@ -31,6 +33,7 @@
  * USB commands: p = pause/resume, z = zero stats, 1..9 = turn that anchor on/off,
  *               f = next round period (25/100/50/20/10/0 ms) to find the max update rate,
  *               d = DIST lines on/off, r = tries per anchor per round (2/3/1),
+ *               k = clock offset smoothing on/off (off: d_raw = d_frame, as before v3.6),
  *               i = IMU lines on/off, g = IMU re-init + gyro bias (keep the tag still;
  *               ranging stops for ~0.7 s),
  *               "C<id> <scale> <bias>\n" = range compensation of that anchor (bias in m),
@@ -132,6 +135,18 @@ static const uint16_t ROUND_PERIODS[] = {25, 100, 50, 20, 10, 0};
 #define RESP_RX_TIMEOUT_UUS 4000
 #define RESP_WAIT_MS 10
 
+/* SS-TWR corrects for the anchor's clock with the offset measured on the reply:
+ * tof error = c * REPLY_DELAY * (offset error) / 2, 4.5 cm per 0.1 ppm at 3 ms. One
+ * reading is noisy (static logs up to v3.5: white range noise ~11 cm at 0.5 m, i.e.
+ * ~0.25 ppm), the crystals drift only slowly, so the correction uses a low-pass of the
+ * readings per anchor. Readings are in 1/2^26 (0.0149 ppm). A reading further than
+ * CLK_GATE from the smoothed value is a glitch, not drift; after CLK_STALE_MS without an
+ * accepted reading the smoothing restarts from the next one. */
+#define CLK_ALPHA 0.05f /* ~20 replies, 0.5 s at 40 Hz */
+#define CLK_GATE 134.0f /* 2 ppm */
+#define CLK_STALE_MS 2000
+static bool clk_smooth_on = true;
+
 /* A missed reply is retried at once with a new seq, so one lost frame no longer
  * costs the anchor's range for the whole round. 'r' cycles TRIES_CHOICES. */
 #define MAX_TRIES 2
@@ -197,6 +212,10 @@ struct anchor_stats_t {
   uint8_t strong_row;
   uint16_t hold;
   bool just_down;
+  /* Smoothed clock offset of this anchor (kept across windows). */
+  float clk;
+  bool clk_ok;
+  uint32_t clk_ms;
 };
 static anchor_stats_t stats[N_ANCHORS];
 static uint16_t round_period_ms = ROUND_PERIOD_MS;
@@ -211,6 +230,7 @@ static bool print_dist = true;
 /* This frame's raw ranges. */
 static bool rng_ok[N_ANCHORS];
 static float rng_m[N_ANCHORS];
+static float rng_frame_m[N_ANCHORS]; /* with this reply's clock offset alone */
 static uint32_t rng_ms[N_ANCHORS];
 
 /* Frame stats, this stats window. */
@@ -345,7 +365,7 @@ static void banner(void)
   say(line);
   snprintf(line, sizeof(line), "tries per anchor %u", max_tries);
   say(line);
-  say("commands: p = pause/resume, z = zero stats, 1..9 = anchor on/off, f = round period, d = DIST on/off, r = tries, i = IMU on/off, g = IMU init + gyro bias");
+  say("commands: p = pause/resume, z = zero stats, 1..9 = anchor on/off, f = round period, d = DIST on/off, r = tries, k = clock smoothing, i = IMU on/off, g = IMU init + gyro bias");
   say(imu_ok ? "imu MPU6050 ok" : imu_tried ? "imu not running (g = retry)" : "imu starting after the DW3000");
   /* Last: uwb_tracker answers this line with the C/L commands. */
   print_anchors();
@@ -731,15 +751,30 @@ static bool range_one(uint8_t idx)
   /* Read twice: a glitch read would bend the clock correction. */
   int16_t clk_a = dwt_readclockoffset();
   int16_t clk_b = dwt_readclockoffset();
-  double clock_offset_ratio = (clk_a == clk_b) ? (double)clk_a / (double)(1UL << 26) : 0.0;
+  uint32_t now_ms = millis();
+  if (clk_a == clk_b) {
+    if (!st->clk_ok || now_ms - st->clk_ms > CLK_STALE_MS) {
+      st->clk = clk_a;
+      st->clk_ok = true;
+      st->clk_ms = now_ms;
+    } else if (fabsf((float)clk_a - st->clk) < CLK_GATE) {
+      st->clk += CLK_ALPHA * ((float)clk_a - st->clk);
+      st->clk_ms = now_ms;
+    }
+  }
+  /* Before v3.6 a glitch read used 0, an error of ~45 cm per ppm of real offset. */
+  float clk_frame = (clk_a == clk_b) ? (float)clk_a : (st->clk_ok ? st->clk : 0.0f);
+  float clk_use = (clk_smooth_on && st->clk_ok) ? st->clk : clk_frame;
   uint32_t poll_rx_ts, resp_tx_ts;
   resp_msg_get_ts(&rx_buffer[IDX_POLL_RX_TS], &poll_rx_ts);
   resp_msg_get_ts(&rx_buffer[IDX_RESP_TX_TS], &resp_tx_ts);
 
   int32_t rtd_init = (int32_t)(resp_rx_ts - poll_tx_ts);
   int32_t rtd_resp = (int32_t)(resp_tx_ts - poll_rx_ts);
-  double tof = (((double)rtd_init - (double)rtd_resp * (1.0 - clock_offset_ratio)) / 2.0) * DWT_TIME_UNITS;
+  const double ratio_unit = 1.0 / (double)(1UL << 26);
+  double tof = (((double)rtd_init - (double)rtd_resp * (1.0 - clk_use * ratio_unit)) / 2.0) * DWT_TIME_UNITS;
   double distance = tof * SPEED_OF_LIGHT;
+  double tof_frame = (((double)rtd_init - (double)rtd_resp * (1.0 - clk_frame * ratio_unit)) / 2.0) * DWT_TIME_UNITS;
 
   /* newlib-nano printf has no %f. */
   int cm = (int)(distance * 100.0 + (distance < 0 ? -0.5 : 0.5));
@@ -748,7 +783,8 @@ static bool range_one(uint8_t idx)
   st->rx_dbm_sum += last_rx_dbm;
   rng_ok[idx] = true;
   rng_m[idx] = (float)distance;
-  rng_ms[idx] = millis();
+  rng_frame_m[idx] = (float)(tof_frame * SPEED_OF_LIGHT);
+  rng_ms[idx] = now_ms;
   uint32_t dt = micros() - t0;
   xchg_us_sum += dt;
   xchg_n++;
@@ -832,7 +868,8 @@ static void iir_frame(void)
       len += put_fixed(line + len, sizeof(line) - len, st->out);
       len += snprintf(line + len, sizeof(line) - len, " m raw ");
       len += put_fixed(line + len, sizeof(line) - len, rng_m[i]);
-      snprintf(line + len, sizeof(line) - len, " t %lu", (unsigned long)rng_ms[i]);
+      len += snprintf(line + len, sizeof(line) - len, " t %lu rf ", (unsigned long)rng_ms[i]);
+      put_fixed(line + len, sizeof(line) - len, rng_frame_m[i]);
       say(line);
     }
   }
@@ -979,6 +1016,9 @@ static void handle_usb(void)
       say(print_imu ? "IMU lines on" : "IMU lines off");
     } else if (c == 'g' || c == 'G') {
       imu_start();
+    } else if (c == 'k' || c == 'K') {
+      clk_smooth_on = !clk_smooth_on;
+      say(clk_smooth_on ? "clock offset smoothed" : "clock offset per reply");
     } else if (c == 'd' || c == 'D') {
       print_dist = !print_dist;
       say(print_dist ? "DIST lines on" : "DIST lines off");
