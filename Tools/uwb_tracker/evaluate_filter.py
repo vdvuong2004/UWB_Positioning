@@ -1,32 +1,27 @@
 """
-Quantitative Benchmark & Verification for UWB_IMU_Filter.
+Simulation check of the tracker filter, no hardware needed.
 
-Simulates a challenging indoor tracking run matching UWB_Positioning hardware:
-  - 3 Anchors matching anchors.json: (0, 4.5), (0, 0), (-4.9, 4.5)
-  - Tag starts stationary for 1.0s at an unknown initial heading (+125 deg)
-  - Moves along a figure-8 path with Roll/Pitch tilt oscillation, gyro Z bias (+0.8 dps),
-    and accelerometer bias (+0.02 g)
-  - Sustains TWO heavy NLOS obstacle blockages:
-      * Anchor 3 blocked during t = 5.0..6.5 s (+1.1 m bias, 60 UWB frames!)
-      * Anchor 1 blocked during t = 10.0..11.2 s (+0.9 m bias, 48 UWB frames!)
-
-Compares 4 approaches on identical input data:
-  1. Raw Least-Squares (Gauss-Newton)
-  2. Legacy UWB-Only EKF (from UWB_Positioning repo: GATE=3.0 + hard-reset at 6 rejects)
-  3. New Robust UWB-Only EKF (fallback mode without IMU)
-  4. New UWB + IMU Tightly-Coupled 8-state EKF (full sensor fusion)
+3 anchors, 18 s figure-8 walk: still for 1 s with an unknown heading (125 deg), tilt
+oscillation, gyro bias (0.8 deg/s on Z), accel bias (~0.015 g), 12 cm range noise,
+1.5% spikes and two NLOS blocks: anchor 3 +1.15 m at 5.0-6.5 s, anchor 1 +0.95 m
+at 10.0-11.2 s. Compares on the same data:
+  1. least squares (Gauss-Newton)
+  2. the earlier UWB-only EKF (3-sigma gate, restart after 6 rejects)
+  3. FusionTracker without IMU
+  4. FusionTracker with IMU
+Prints the RMS errors and writes benchmark_comparison.png.
 """
 
 import math
 import os
 import numpy as np
 
-from attitude_filter import GRAVITY, euler_to_quat, quat_to_rotmat
+from attitude_filter import GRAVITY, euler_to_quat, quat_mul, quat_to_rotmat
 from uwb_imu_ekf import FusionTracker, least_squares_fix
 
 
 class LegacyRangeEKF:
-    """Exact copy of original RangeEKF from UWB_Positioning/Tools/uwb_tracker/uwb_tracker.py."""
+    """UWB-only EKF of the earlier uwb_tracker.py (constant velocity, 3-sigma gate)."""
     GATE = 3.0
 
     def __init__(self, range_sigma=0.12, accel_sigma=0.5):
@@ -94,20 +89,10 @@ def run_benchmark():
     sigma_r = 0.12
 
     def truth_at(t):
-        # Smooth C^2 phase progression tau(t) starting at rest (t < 1.0)
-        # Body faces arbitrary initial heading 125 deg and turns smoothly with the figure-8!
+        # path phase: still until 1 s, speeds up over 1.2 s, then constant
         if t < 1.0:
-            tau = 0.0
-            dtau = 0.0
-            ddtau = 0.0
+            tau = dtau = ddtau = 0.0
         elif t < 2.2:
-            # Smooth ramp up over 1.2 s using polynomial quintic/cosine
-            u = (t - 1.0) / 1.2
-            s = 0.5 * (1.0 - math.cos(math.pi * u))
-            ds = 0.5 * (math.pi / 1.2) * math.sin(math.pi * u)
-            # Integrate s smoothly: for simplicity, use s*omega as dtau with exact derivative
-            tau = (t - 1.0) - (1.2 / math.pi) * math.sin(math.pi * u) if False else None
-            # Let's define smooth phase directly: tau = 0.5 * t_eff^2 / ramp at start
             tau = (t - 1.0) ** 2 / (2.0 * 1.2)
             dtau = (t - 1.0) / 1.2
             ddtau = 1.0 / 1.2
@@ -120,8 +105,7 @@ def run_benchmark():
         dw = omega_path * dtau
         ddw = omega_path * ddtau
 
-        # Local figure-8 rotated so initial tangent aligns with yaw_offset = 125 deg
-        # Unrotated initial tangent at w=0 is (1, 1.1) -> angle ~47.73 deg
+        # figure-8 rotated so that its first tangent points at yaw_offset
         base_ang = math.atan2(1.1, 1.0)
         rot_ang = yaw_offset - base_ang
         cr_a, sr_a = math.cos(rot_ang), math.sin(rot_ang)
@@ -145,7 +129,7 @@ def run_benchmark():
         ax = cr_a * lax - sr_a * lay
         ay = sr_a * lax + cr_a * lay
 
-        # Smooth physical heading: rotates continuously with path + gentle yaw oscillation
+        # heading: offset + slow oscillation
         yaw = yaw_offset + 0.5 * math.sin(0.6 * w)
         yaw_rate = 0.5 * 0.6 * math.cos(0.6 * w) * dw
         roll = 0.10 * math.sin(2.0 * t)
@@ -191,7 +175,6 @@ def run_benchmark():
             w_body = np.zeros(3)
         else:
             q_conj = np.array([q_prev[0], -q_prev[1], -q_prev[2], -q_prev[3]])
-            from attitude_filter import quat_mul
             dq = quat_mul(q_conj, q_bw)
             if dq[0] < 0:
                 dq = -dq
@@ -204,10 +187,10 @@ def run_benchmark():
         q_prev = q_bw
         g_body_dps = np.rad2deg(w_body) + gyro_bias_dps + rng.normal(0.0, 0.2, 3)
 
-        # Feed 100 Hz IMU to fusion tracker
+        # 100 Hz IMU
         fusion_tracker.add_imu(t, t * 1000.0, a_body_g, g_body_dps)
 
-        # Every 25 ms (2-3 steps -> 40 Hz UWB round)
+        # a UWB round every 3rd IMU sample
         if step % 3 == 0:
             is_nlos_now = (5.0 <= t <= 6.5) or (10.0 <= t <= 11.2)
             ls_now = None
@@ -221,7 +204,7 @@ def run_benchmark():
                     r += rng.uniform(0.5, 1.2)
                 r = max(r, 0.05)
 
-                # 1. Legacy UWB-only EKF
+                # earlier UWB-only EKF
                 legacy_last[tag] = (t, r)
                 fresh = [(anchors[k]["pos"], v[1]) for k, v in legacy_last.items() if t - v[0] < 1.5]
                 if len(fresh) >= 3:
@@ -243,10 +226,8 @@ def run_benchmark():
                     legacy_ekf.predict(t)
                     legacy_ekf.update(a["pos"], r)
 
-                # 2. New Robust UWB-only (no IMU)
                 robust_uwb_only.add_range(t, tag, r, r)
 
-                # 3. New UWB + IMU Fusion
                 fusion_tracker.add_range(t, tag, r, r)
 
             if ls_now is not None and legacy_ekf.x is not None and fusion_tracker.ekf.is_initialized():
@@ -273,58 +254,55 @@ def run_benchmark():
         max_err = float(np.max(err))
         return rms_all, rms_los, rms_nlos, max_err
 
-    print("=== BENCHMARK RESULTS (with 1.5s & 1.2s NLOS Obstacle Bursts) ===")
+    print("Simulation, NLOS blocks of 1.5 s and 1.2 s")
     for name, est in [
         ("1. Raw Least-Squares", ls),
-        ("2. Legacy UWB-Only EKF", leg),
-        ("3. Robust UWB-Only EKF", rob),
-        ("4. New UWB + IMU EKF", fus),
+        ("2. Earlier UWB-only EKF", leg),
+        ("3. Tracker without IMU", rob),
+        ("4. Tracker with IMU", fus),
     ]:
         all_r, los_r, nlos_r, mx = metrics(est)
         print(f"{name:24s} | RMS All: {all_r:.3f} m | LOS: {los_r:.3f} m | NLOS: {nlos_r:.3f} m | Max: {mx:.3f} m")
-    print(f"Legacy EKF false restarts: {legacy_restarts} | Fusion EKF restarts: {fusion_tracker.n_restarts}")
+    print(f"Restarts: earlier EKF {legacy_restarts}, tracker with IMU {fusion_tracker.n_restarts}")
     yaw_err_deg = abs(math.degrees((fusion_tracker.ekf.get_yaw() - truth_at(T_TOTAL - dt)[5] + math.pi) % (2 * math.pi) - math.pi))
-    print(f"Final Yaw error (auto-aligned from unknown 125 deg): {yaw_err_deg:.2f} deg")
+    print(f"Final yaw error (start heading unknown): {yaw_err_deg:.2f} deg")
 
-    # Save comparison figure
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
 
-    # Left: 2D Trajectory
     for k, a in anchors.items():
         ax1.plot(*a["pos"], "^", markersize=11, label=f"Anchor {k}")
-    ax1.plot(gt[:, 0], gt[:, 1], "k-", linewidth=2.2, label="Ground Truth")
+    ax1.plot(gt[:, 0], gt[:, 1], "k-", linewidth=2.2, label="Truth")
     ax1.plot(ls[:, 0], ls[:, 1], ".", color="0.7", markersize=3, label="Raw LS")
-    ax1.plot(leg[:, 0], leg[:, 1], "--", color="tab:orange", linewidth=1.3, label="Legacy EKF")
-    ax1.plot(fus[:, 0], fus[:, 1], "-", color="tab:red", linewidth=2.0, label="New UWB+IMU EKF")
+    ax1.plot(leg[:, 0], leg[:, 1], "--", color="tab:orange", linewidth=1.3, label="Earlier EKF")
+    ax1.plot(fus[:, 0], fus[:, 1], "-", color="tab:red", linewidth=2.0, label="Tracker with IMU")
     ax1.set_aspect("equal")
     ax1.grid(True, alpha=0.3)
     ax1.set_xlabel("x (m)")
     ax1.set_ylabel("y (m)")
-    ax1.set_title("2D Trajectory under Heavy NLOS Obstacles")
+    ax1.set_title("Trajectory with NLOS blocks")
     ax1.legend(fontsize=8)
 
-    # Right: Position error over time
     ts = np.array(ts_eval)
-    ax2.axvspan(5.0, 6.5, color="red", alpha=0.12, label="NLOS Block (Anchor 3)")
-    ax2.axvspan(10.0, 11.2, color="purple", alpha=0.12, label="NLOS Block (Anchor 1)")
+    ax2.axvspan(5.0, 6.5, color="red", alpha=0.12, label="NLOS anchor 3")
+    ax2.axvspan(10.0, 11.2, color="purple", alpha=0.12, label="NLOS anchor 1")
     ax2.plot(ts, np.linalg.norm(ls - gt, axis=1), color="0.7", alpha=0.7, linewidth=1.0, label="Raw LS")
-    ax2.plot(ts, np.linalg.norm(leg - gt, axis=1), color="tab:orange", linewidth=1.3, label="Legacy EKF")
-    ax2.plot(ts, np.linalg.norm(rob - gt, axis=1), color="tab:blue", linewidth=1.3, label="Robust UWB-Only")
-    ax2.plot(ts, np.linalg.norm(fus - gt, axis=1), color="tab:red", linewidth=1.8, label="New UWB+IMU EKF")
+    ax2.plot(ts, np.linalg.norm(leg - gt, axis=1), color="tab:orange", linewidth=1.3, label="Earlier EKF")
+    ax2.plot(ts, np.linalg.norm(rob - gt, axis=1), color="tab:blue", linewidth=1.3, label="Tracker without IMU")
+    ax2.plot(ts, np.linalg.norm(fus - gt, axis=1), color="tab:red", linewidth=1.8, label="Tracker with IMU")
     ax2.grid(True, alpha=0.3)
     ax2.set_xlabel("Time (s)")
-    ax2.set_ylabel("2D Position Error (m)")
-    ax2.set_title("Position Error Over Time")
+    ax2.set_ylabel("2D position error (m)")
+    ax2.set_title("Position error")
     ax2.legend(fontsize=8)
 
     out_png = os.path.join(os.path.dirname(os.path.abspath(__file__)), "benchmark_comparison.png")
     fig.tight_layout()
     fig.savefig(out_png, dpi=130)
-    print(f"Saved plot: {out_png}")
+    print(f"Saved {out_png}")
 
 
 if __name__ == "__main__":

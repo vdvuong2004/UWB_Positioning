@@ -2,9 +2,9 @@
 Offline evaluation of a logged run against a known path (for the thesis numbers and plots).
 
 Replays a log written by uwb_tracker.py --log (uwb_tag v3.4+: DIST lines carry the tag time)
-through two filters, both on the tag clock:
-  UWB-only  today's map: the tag-filtered ranges (median + IIR + dead band), constant-velocity EKF
-  UWB+IMU   uwb_tracker --imu: raw ranges, IMU prediction, zero-velocity updates
+through the tracker of uwb_tracker.py twice, on the tag clock:
+  UWB-only  without the IMU lines (its constant-velocity fallback)
+  UWB+IMU   with them (IMU prediction, zero-velocity updates), as on the live map
 and reports, for each:
   - the distance from the track to the true path (a polyline in map metres, e.g. the tile
     rectangle the tag was pushed along): mean, rms, 95th percentile, max,
@@ -16,7 +16,7 @@ The log's ranges are corrected for the compensation the tag applied when it was 
 fitted later applies to old logs too.
 
     python evaluate.py walk_los.txt --path "-0.6,-0.6 -3.6,-0.6 -3.6,0 -0.6,0 -0.6,-0.6"
-    python evaluate.py walk_los.txt --path ... --plot run.png --set range_sigma_raw_m=0.4
+    python evaluate.py walk_los.txt --path ... --plot run.png --set gyro_z_sigma_radps=0.005
 A log that holds several runs (--log appends) is split where the PC time restarts;
 --session picks one (default: the longest).
 """
@@ -73,10 +73,11 @@ def path_distance(P, path):
     return best
 
 
-def run(events, anchors, range_sigma, accel_sigma, imu_cfg, drop=None):
+def run(events, cfg, drop=None):
     """Returns (fused track, UWB-only track, fused tracker, UWB-only tracker): rows t, x, y, still."""
-    ft = U.FusionTracker(anchors, range_sigma, accel_sigma, imu_cfg)
-    uw = U.Tracker(anchors, range_sigma, accel_sigma)
+    anchors = cfg["anchors"]
+    ft = U.make_tracker(cfg)
+    uw = U.make_tracker(cfg)
     applied = {}  # compensation the tag applied to its filtered ranges
     F, W = [], []
     for ev in events:
@@ -89,16 +90,17 @@ def run(events, anchors, range_sigma, accel_sigma, imu_cfg, drop=None):
             a = anchors.get(ev[2])
             if a is not None:
                 sc, bi = applied.get(ev[2], (1.0, 0.0))
-                # Filtered value back to the tag's raw scale, then compensated like anchors.json.
-                r_f = a["scale"] * (ev[3] + bi) / sc - a["bias"]
-                uw.add(ev[5], ev[2], r_f, compensated=True)
+                # Filtered value back to the tag's raw scale, then compensated like anchors.json
+                # (used when use_raw_range is off; the raw value is compensated by the tracker).
+                ev = ev[:3] + (a["scale"] * (ev[3] + bi) / sc - a["bias"],) + ev[4:]
+            uw.add_event(ev)
         ft.add_event(ev)
         if ev[0] == "I" and ft.ekf.x is not None and uw.ekf.x is not None:
-            t = ft.ekf.t
+            t = ev[2]
             # UWB-only position at the same time, extrapolated as the map would show it.
-            pu = uw.ekf.x[:2] + uw.ekf.x[2:4] * max(t - uw.ekf.t, 0.0)
-            F.append((t, ft.ekf.x[0], ft.ekf.x[1], float(ft.stationary)))
-            W.append((t, pu[0], pu[1], float(ft.stationary)))
+            pu = uw.ekf.x[:2] + uw.ekf.x[2:4] * max(t - uw.ekf.last_cv_t, 0.0)
+            F.append((t, ft.ekf.x[0], ft.ekf.x[1], float(ft.ekf.is_stationary)))
+            W.append((t, pu[0], pu[1], float(ft.ekf.is_stationary)))
     return np.array(F), np.array(W), ft, uw
 
 
@@ -113,7 +115,7 @@ def main():
     ap.add_argument("--path", required=True, help='true path "x,y x,y ..." in metres (repeat the first point to close it)')
     ap.add_argument("--config", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "anchors.json"))
     ap.add_argument("--session", type=int, help="1-based session in the log (default: the longest)")
-    ap.add_argument("--set", action="append", default=[], help="override an imu parameter, e.g. raw_median=3")
+    ap.add_argument("--set", action="append", default=[], help="override a filter setting, e.g. gyro_z_sigma_radps=0.005")
     ap.add_argument("--gap", type=float, default=2.0, help="artificial outage length, s")
     ap.add_argument("--gap-every", type=float, default=10.0)
     ap.add_argument("--gap-anchor", default="2", help="anchor cut in the one-anchor outages")
@@ -121,12 +123,13 @@ def main():
     ap.add_argument("--plot", help="save track + error plot to this PNG")
     args = ap.parse_args()
 
-    anchors, range_sigma, accel_sigma, _, _, imu_cfg = U.load_config(args.config)
+    cfg = U.load_config(args.config)
+    anchors = cfg["anchors"]
     for kv in args.set:
         k, v = kv.split("=", 1)
-        if k not in imu_cfg:
-            raise SystemExit(f"unknown imu parameter {k} (have {', '.join(imu_cfg)})")
-        imu_cfg[k] = float(v)
+        if k not in U.DEFAULTS:
+            raise SystemExit(f"unknown setting {k} (have {', '.join(U.DEFAULTS)})")
+        cfg[k] = float(v)
     path = np.array([[float(c) for c in p.split(",")] for p in args.path.split()])
 
     sessions = load_sessions(args.log)
@@ -136,11 +139,11 @@ def main():
     times = [ev_time(e) for e in events if e[0] != "C"]
     print(f"{args.log}: {len(sessions)} session(s) {lens}; using #{k + 1}, {times[-1] - times[0]:.0f} s")
     print("anchors.json bias:", {a: v["bias"] for a, v in anchors.items()},
-          "| imu:", {a: v for a, v in imu_cfg.items()})
+          "| filter:", {k: cfg[k] for k in U.DEFAULTS})
 
-    F, W, ft, uw = run(events, anchors, range_sigma, accel_sigma, imu_cfg)
+    F, W, ft, uw = run(events, cfg)
     print(f"restarts: UWB+IMU {ft.n_restarts}, UWB-only {uw.n_restarts}  "
-          f"| zero-velocity updates {ft.n_zupt}, IMU still {100 * F[:, 3].mean():.0f}% of the time")
+          f"| zero-velocity updates {ft.ekf.n_zupt}, IMU still {100 * F[:, 3].mean():.0f}% of the time")
     print("distance to the true path, whole run:")
     for name, X in (("UWB-only", W), ("UWB+IMU ", F)):
         print(f"  {name}  {stats(path_distance(X[:, 1:3], path))}")
@@ -164,7 +167,7 @@ def main():
 
         for label, drop in ((f"anchor {args.gap_anchor} cut", lambda t, a: a == args.gap_anchor and in_gap(t)),
                             ("all anchors cut", lambda t, a: in_gap(t))):
-            Fg, Wg, _, _ = run(events, anchors, range_sigma, accel_sigma, imu_cfg, drop)
+            Fg, Wg, _, _ = run(events, cfg, drop)
             print(f"{label} {args.gap:.0f} s every {args.gap_every:.0f} s ({len(gaps)} gaps), distance to the true path:")
             for name, X in (("UWB-only", Wg), ("UWB+IMU ", Fg)):
                 inside, ends = [], []

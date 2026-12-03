@@ -1,23 +1,16 @@
 """
-Tightly-Coupled UWB + IMU Extended Kalman Filter (8-state + CV fallback).
+UWB + IMU EKF of uwb_tracker.py.
 
-State vector (8x1):
-  x = [px, py, vx, vy, d_yaw, b_ax, b_ay, b_gz]^T
-    px, py : 2D position in UWB map frame (m)
-    vx, vy : 2D velocity in UWB map frame (m/s)
-    d_yaw  : Heading offset from AttitudeFilter World0 frame to UWB map frame (rad)
-             True heading in UWB map = yaw0 + d_yaw
-    b_ax, b_ay : Residual accelerometer bias in Body X, Y axes (m/s^2)
-    b_gz   : Residual gyro Z bias around World Z (rad/s)
+State x = [px, py, vx, vy, d_yaw, b_ax, b_ay, b_gz]:
+  px, py, vx, vy  position (m) and velocity (m/s) in the map (anchor) frame
+  d_yaw           heading of the attitude filter frame (World0) in the map frame,
+                  heading in the map = yaw0 + d_yaw
+  b_ax, b_ay      residual accel bias, body x/y (m/s^2)
+  b_gz            residual gyro bias about the vertical (rad/s)
 
-Key capabilities:
-  - 100 Hz IMU Prediction using 3D tilt-compensated & gravity-removed acceleration
-  - ~40 Hz Tightly-Coupled UWB Range Update (handles single-anchor drops seamlessly)
-  - Asymmetric Huber / Dynamic-R NLOS Rejection (prevents obstacle jumps!)
-  - Joseph-form covariance update (guarantees P remains symmetric & positive definite)
-  - Zero-Velocity Update (ZUPT) + fine gyro bias tracking when stationary
-  - Automatic initial heading alignment (works even if tag starts facing any angle)
-  - Automatic Constant-Velocity fallback when IMU stream is unavailable
+Each IMU line (100 Hz) is a prediction step, each range a scalar update with NLOS
+weighting. ZUPT while the tag is still, d_yaw found from the first move, constant
+velocity prediction when no IMU lines arrive.
 """
 
 import math
@@ -56,7 +49,6 @@ def least_squares_fix(anchor_pos: np.ndarray, ranges: np.ndarray, guess: np.ndar
 
 
 class UwbImuEKF:
-    """8-state Tightly-Coupled UWB + IMU EKF with CV fallback."""
 
     IDX_PX, IDX_PY = 0, 1
     IDX_VX, IDX_VY = 2, 3
@@ -99,12 +91,13 @@ class UwbImuEKF:
         self.is_stationary = False
         self.using_imu = False
         self.yaw_aligned = initial_yaw_deg is not None
+        self.n_zupt = 0
 
-        # Auto-alignment buffers (collects displacement in World0 vs UWB during initial move)
+        # yaw alignment: World0 vs. map displacement over the first move
         self._align_p0_uwb = None
         self._align_v_w0 = np.zeros(2, dtype=float)
         self._align_p_w0 = np.zeros(2, dtype=float)
-        self._neg_streak = {}  # anchor_key -> consecutive negative residual count
+        self._neg_streak = {}  # anchor -> negative residuals in a row
 
     def init(self, pos, t_wall: float, yaw0: float = 0.0):
         """Initialize EKF at 2D position [x, y]."""
@@ -117,7 +110,7 @@ class UwbImuEKF:
             0.30 ** 2, 0.30 ** 2,   # px, py
             0.50 ** 2, 0.50 ** 2,   # vx, vy
             yaw_std ** 2,           # d_yaw
-            0.03 ** 2, 0.03 ** 2,   # b_ax, b_ay (already 6-face calibrated on STM32)
+            0.03 ** 2, 0.03 ** 2,   # b_ax, b_ay (the tag applies the 6-face calibration)
             0.02 ** 2,              # b_gz
         ])
         self.last_cv_t = t_wall
@@ -139,9 +132,7 @@ class UwbImuEKF:
         return wrap_angle(self.yaw0 + self.x[self.IDX_DYAW])
 
     def predict_imu(self, att_out: dict, t_wall: float):
-        """
-        100 Hz IMU Prediction Step using gravity-removed acceleration from AttitudeFilter.
-        """
+        """Prediction from one IMU sample (output of AttitudeFilter.update)."""
         self.last_imu_wall_t = t_wall
         self.last_cv_t = t_wall
         self.using_imu = True
@@ -165,11 +156,10 @@ class UwbImuEKF:
         d_yaw = self.x[self.IDX_DYAW]
         b_gz = self.x[self.IDX_BGZ]
 
-        # 1. Remove estimated body accel bias, rotate to World0, remove gravity
+        # body accel minus bias, rotated to World0, minus gravity
         a_body_corr = np.array([a_body[0] - b_ax, a_body[1] - b_ay, a_body[2]], dtype=float)
         a_lin0 = R @ a_body_corr - np.array([0.0, 0.0, GRAVITY])
 
-        # Accumulate World0 motion for automatic initial yaw alignment if needed
         if self.auto_align_yaw and not self.yaw_aligned:
             if self.is_stationary:
                 self._align_v_w0[:] = 0.0
@@ -179,8 +169,7 @@ class UwbImuEKF:
                 self._align_p_w0 += self._align_v_w0 * dt + 0.5 * a_lin0[:2] * (dt * dt)
                 self._align_v_w0 += a_lin0[:2] * dt
 
-        # 2. If heading isn't aligned yet, do NOT push position with unaligned IMU accel!
-        # Instead propagate with Constant Velocity while accumulating World0 motion for auto-alignment.
+        # Heading still unknown: the accel cannot be rotated into the map yet, predict with constant velocity.
         px, py, vx, vy = self.x[0], self.x[1], self.x[2], self.x[3]
         dt2 = dt * dt
         dt3 = dt2 * dt
@@ -207,23 +196,21 @@ class UwbImuEKF:
                 self._update_zupt(att_out["wz_world"])
             return
 
-        # 3. Rotate horizontal acceleration World0 -> UWB Map Frame via R_z(d_yaw)
+        # World0 -> map
         c, s = math.cos(d_yaw), math.sin(d_yaw)
         Rz = np.array([[c, -s], [s, c]], dtype=float)
         a_w = Rz @ a_lin0[:2]
         self.a_world = a_w
 
-        # Mapping from body accel bias [b_ax, b_ay] -> world acceleration
+        # body accel bias -> map accel
         M = Rz @ R[:2, :2]
 
-        # 4. Nonlinear State Propagation
         self.x[0] = px + vx * dt + 0.5 * a_w[0] * dt2
         self.x[1] = py + vy * dt + 0.5 * a_w[1] * dt2
         self.x[2] = vx + a_w[0] * dt
         self.x[3] = vy + a_w[1] * dt
         self.x[4] = wrap_angle(d_yaw - b_gz * dt)
 
-        # 5. Linearized Transition Jacobian F (8x8)
         F = np.eye(8, dtype=float)
         F[0, 2] = dt
         F[1, 3] = dt
@@ -241,11 +228,9 @@ class UwbImuEKF:
         # d(d_yaw) / d(b_gz) = -dt
         F[4, 7] = -dt
 
-        # 6. Process Noise Covariance Q (8x8)
         qa = self.q_acc_imu
 
         Q = np.zeros((8, 8), dtype=float)
-        # Position-velocity coupled acceleration noise
         for i in (0, 1):
             Q[i, i] = qa * dt4 / 4.0
             Q[i, i + 2] = Q[i + 2, i] = qa * dt3 / 2.0
@@ -259,19 +244,15 @@ class UwbImuEKF:
         self.P = F @ self.P @ F.T + Q
         self.P = 0.5 * (self.P + self.P.T)
 
-        # 7. Apply Zero-Velocity Update (ZUPT) when tag is physically stationary
         if self.is_stationary:
             self._update_zupt(att_out["wz_world"])
 
     def predict_cv(self, t_wall: float):
-        """
-        Fallback Constant-Velocity Prediction when IMU packets are absent (> 0.15 s).
-        """
+        """Constant-velocity prediction, used only when no IMU line came for 0.15 s."""
         if self.x is None:
             self.last_cv_t = t_wall
             return
         if self.last_imu_wall_t is not None and (t_wall - self.last_imu_wall_t) < 0.15:
-            # IMU is active; prediction is already driven at 100 Hz by predict_imu()
             return
 
         self.using_imu = False
@@ -301,8 +282,8 @@ class UwbImuEKF:
         self.P = 0.5 * (self.P + self.P.T)
 
     def _update_zupt(self, wz_world: float):
-        """Zero-Velocity Update + gyro Z residual bias tracking when stationary."""
-        # 1. Velocity -> [0, 0]
+        """Tag still: velocity = 0, and the vertical gyro rate measures b_gz."""
+        self.n_zupt += 1
         H_v = np.zeros((2, 8), dtype=float)
         H_v[0, 2] = 1.0
         H_v[1, 3] = 1.0
@@ -316,7 +297,6 @@ class UwbImuEKF:
         I_KH = np.eye(8) - K_v @ H_v
         self.P = I_KH @ self.P @ I_KH.T + K_v @ R_v @ K_v.T
 
-        # 2. Stationary World-Z gyro reading -> b_gz
         H_g = np.zeros((1, 8), dtype=float)
         H_g[0, 7] = 1.0
         R_g = np.array([[0.015 ** 2]], dtype=float)
@@ -330,10 +310,7 @@ class UwbImuEKF:
         self.P = 0.5 * (self.P + self.P.T)
 
     def try_align_yaw(self):
-        """
-        Automatically resolves unknown initial yaw (even at 90 or 180 deg)
-        by comparing UWB displacement against World0 IMU displacement on first motion.
-        """
+        """d_yaw from the first move: direction of the UWB displacement vs. the IMU (World0) one."""
         if self.x is None or not self.auto_align_yaw or self.yaw_aligned:
             return False
         if self._align_p0_uwb is None:
@@ -349,14 +326,12 @@ class UwbImuEKF:
             ang_w0 = math.atan2(self._align_p_w0[1], self._align_p_w0[0])
             d_yaw_new = wrap_angle(ang_uwb - ang_w0)
             self.x[4] = d_yaw_new
-            # Rotate velocity to match newly resolved heading
             c, s = math.cos(d_yaw_new), math.sin(d_yaw_new)
             v_rot = np.array([
                 c * self._align_v_w0[0] - s * self._align_v_w0[1],
                 s * self._align_v_w0[0] + c * self._align_v_w0[1],
             ], dtype=float)
             self.x[2:4] = 0.5 * self.x[2:4] + 0.5 * v_rot
-            # Tighten yaw uncertainty now that coarse heading is resolved
             self.P[4, 4] = math.radians(22.0) ** 2
             self.P[4, :4] = 0.0
             self.P[:4, 4] = 0.0
@@ -367,10 +342,7 @@ class UwbImuEKF:
         return False
 
     def update_range(self, anchor_pos: np.ndarray, r: float, t_wall: float = None, anchor_id: str = "") -> bool:
-        """
-        Tightly-Coupled UWB Range Update with 3-zone IGG3 NLOS Rejection.
-        Returns True if measurement was accepted/weighted, False if hard-rejected.
-        """
+        """Range update with IGG3-type weighting. False = rejected."""
         if self.x is None:
             return False
 
@@ -388,12 +360,9 @@ class UwbImuEKF:
         S0 = h_p_ht + self.r_var
         sigma_innov = math.sqrt(max(S0, 1e-9))
 
-        # 3-Zone Asymmetric IGG3 Robust M-Estimator for UWB NLOS:
-        # Note on negative residuals (y < -3.0*sigma):
-        #   - 1-2 samples in a row: unphysical glitch -> reject.
-        #   - >= 3 consecutive negative residuals from the same anchor: UWB doesn't have sustained
-        #     negative NLOS! This means the EKF drifted away during a prior outage and this anchor
-        #     just came back clean -> accept with moderated R so EKF snaps back cleanly!
+        # NLOS only makes ranges longer: positive residuals are down-weighted above 2 sigma and
+        # rejected above 3.2 sigma or 0.55 m. A short negative one is a glitch; 3 in a row from one
+        # anchor mean the filter drifted during an outage, so they are taken with 4x R.
         current_r_var = self.r_var
         if y < -3.0 * sigma_innov:
             streak = self._neg_streak.get(anchor_id, 0) + 1
@@ -415,12 +384,12 @@ class UwbImuEKF:
         self.x = self.x + K.flatten() * y
         self.x[4] = wrap_angle(self.x[4])
 
-        # Clamp biases to physically sensible bounds so unobservable modes can't run away
+        # the biases are weakly observable: keep them bounded
         self.x[5] = max(-0.5, min(0.5, self.x[5]))
         self.x[6] = max(-0.5, min(0.5, self.x[6]))
         self.x[7] = max(-0.15, min(0.15, self.x[7]))
 
-        # Joseph form covariance update (numerically stable, preserves PSD & symmetry)
+        # Joseph form
         I_KH = np.eye(8) - K @ H
         self.P = I_KH @ self.P @ I_KH.T + (K @ K.T) * current_r_var
         self.P = 0.5 * (self.P + self.P.T)
@@ -433,10 +402,8 @@ class UwbImuEKF:
 
 
 class FusionTracker:
-    """
-    High-level tracker wrapping AttitudeFilter + UwbImuEKF + least_squares_fix.
-    Supports both UWB+IMU mode (100Hz + 40Hz) and UWB-only fallback seamlessly.
-    """
+    """AttitudeFilter + UwbImuEKF, with least-squares fixes for start and restart.
+    Without IMU lines the same filter runs on UWB only."""
 
     CLEAN_FIX_RMS = 0.25
     DIVERGED_FIXES = 6
@@ -486,6 +453,37 @@ class FusionTracker:
         self.fixes = deque(maxlen=60)
         self.track = deque(maxlen=400)
         self.centre = np.mean([a["pos"] for a in anchors.values()], axis=0)
+        self.clock_offset = None  # min(PC time - tag time) seen on IMU lines
+        self.newest = None
+        self.n_clock_resets = 0
+
+    def add_event(self, ev):
+        """One event of uwb_tracker.parse_event, on the tag clock: IMU lines always carry it,
+        DIST lines since uwb_tag v3.4 (older tags: PC time shifted onto the tag clock)."""
+        if ev[0] == "I":
+            _, t_pc, t, a, w = ev
+            off = t_pc - t
+            self.clock_offset = off if self.clock_offset is None else min(self.clock_offset, off)
+        else:
+            _, t_pc, tag, r_filt, r_raw, t = ev
+            if t is None:
+                t = t_pc - (self.clock_offset or 0.0)
+        if self.newest is not None and t < self.newest - 2.0:
+            self._reset_clock()  # tag restarted, or a log with several runs
+        self.newest = t if self.newest is None else max(self.newest, t)
+        if ev[0] == "I":
+            self.add_imu(t, t * 1000.0, a, w)
+        else:
+            self.add_range(t, tag, r_filt, r_raw)
+
+    def _reset_clock(self):
+        self.ekf.x = None
+        self.ekf.last_imu_wall_t = None
+        self.att.reset()
+        self.last.clear()
+        self.last_fix = None
+        self.clock_offset = self.newest = None
+        self.n_clock_resets += 1
 
     def add_imu(self, t_wall: float, t_ms: float, accel_g, gyro_dps):
         """Process one 100 Hz IMU packet."""
@@ -495,7 +493,7 @@ class FusionTracker:
         att_out = self.att.update(t_ms, accel_g, gyro_dps)
         self.ekf.predict_imu(att_out, t_wall)
         if self.ekf.is_initialized():
-            # Record track smoothly at ~30-50Hz without flooding plot memory
+            # every 2nd sample is enough for the plot
             if self.n_imu % 2 == 0:
                 self.track.append(self.ekf.x[:2].copy())
 
@@ -506,14 +504,14 @@ class FusionTracker:
             self.n_unknown += 1
             return
 
-        # Choose zero-lag compensated raw range if configured and available
+        # raw range compensated here (no IIR lag)
         if d_raw is not None and self.use_raw_range:
             r = a["scale"] * d_raw - a["bias"]
         elif d_raw is not None:
-            # Tag already applied scale * d - bias + IIR
+            # compensated + IIR on the tag
             r = d_filt
         else:
-            # Legacy format without 'raw'
+            # old tag without raw
             r = a["scale"] * d_filt - a["bias"]
 
         self.last[tag] = (t_wall, r)
@@ -534,7 +532,7 @@ class FusionTracker:
                     self.n_used += 1
             return
 
-        # Compute LS fix for initialization & clean-fix divergence watch
+        # LS fix: start, and divergence check
         if len(fresh) >= 3:
             guess = self.ekf.x[:2] if self.ekf.is_initialized() else self.centre
             fix = least_squares_fix(
@@ -549,8 +547,8 @@ class FusionTracker:
                     yaw0 = quat_to_euler(self.att.q)[2] if self.att.q is not None else 0.0
                     self.ekf.init(p, t_wall, yaw0=yaw0)
                 else:
-                    # With 3 anchors, 1 blocked anchor can STILL make least-squares appear clean (rms < 0.25m)
-                    # at a shifted fake point! Never reset if >= 2 anchors currently agree with the EKF.
+                    # With 3 anchors one blocked anchor can still give a clean-looking (rms < 0.25 m) but
+                    # shifted fix, so no restart while 2 anchors agree with the filter.
                     n_agree = sum(
                         1 for apos, arng in fresh
                         if abs(arng - float(np.linalg.norm(self.ekf.x[:2] - apos))) < max(0.45, 3.5 * self.range_sigma)
@@ -565,7 +563,7 @@ class FusionTracker:
                     else:
                         self.disagree = 0
 
-                # Restart ONLY if filter has truly lost track of ALL anchors for a sustained period
+                # restart after DIVERGED_FIXES clean fixes in a row far from the filter
                 if self.disagree >= self.DIVERGED_FIXES:
                     self.ekf.init(p, t_wall, yaw0=self.ekf.yaw0)
                     self.disagree = 0
@@ -574,7 +572,7 @@ class FusionTracker:
         if not self.ekf.is_initialized():
             return
 
-        # Fallback CV predict if IMU isn't active
+        # no-op while IMU lines arrive
         self.ekf.predict_cv(t_wall)
 
         if self.ekf.update_range(a["pos"], r, t_wall=t_wall, anchor_id=tag):

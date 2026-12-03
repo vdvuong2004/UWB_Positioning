@@ -28,13 +28,14 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from uwb_tracker import G, Attitude, parse_event  # noqa: E402
+from attitude_filter import GRAVITY as G, AttitudeFilter  # noqa: E402
+from uwb_tracker import parse_event  # noqa: E402
 
 WIN = 50  # 0.5 s window of the still detector
 STILL_GYRO_DPS = 2.0
 STILL_ACC_STD_G = 0.01
 STILL_GRAV_G = 0.02  # window mean accel vs gravity expected from the attitude (catches steady pushes)
-QUIET_N = 100  # quiet this long counts as still anyway (see FusionTracker.QUIET_N)
+QUIET_N = 100  # quiet this long counts as still anyway (a tilt error would fail the gravity check)
 # "Stopped" for the end of a push: looser than still, a hand resting on the tag after a
 # push keeps the gyro at 5-30 dps for seconds while the velocity drift goes on.
 STOP_WIN = 30
@@ -116,23 +117,29 @@ def analyse(path, yaw0_deg):
           f"max {dt.max() * 1000:.0f} ms, gaps > 20 ms: {int(np.sum(dt > 0.02))} "
           f"({100 * np.sum(dt > 0.02) / len(dt):.1f}%)  -> use the measured dt, not 10 ms")
 
-    # Attitude over the whole log (the gyro carries it through the moves), with the
-    # same causal still detector as uwb_tracker --imu: over the last 0.5 s the gyro is
-    # small, the accel steady, and the accel matches the gravity of the attitude.
+    # Attitude over the whole log (the gyro carries it through the moves) with the tracker's
+    # filter (attitude_filter.AttitudeFilter). Still segments, causal: over the last 0.5 s the
+    # gyro is small, the accel steady, and the accel matches the gravity of the attitude.
     still = np.zeros(n, dtype=bool)
     wn = np.linalg.norm(w, axis=1)
-    att = Attitude(math.radians(yaw0_deg))
+    att = AttitudeFilter()
+    c, s = math.cos(math.radians(yaw0_deg)), math.sin(math.radians(yaw0_deg))
+    rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])  # start frame -> map
     a_lin = np.zeros((n, 3))
     euler = np.zeros((n, 3))
+    up_body = None  # world z in the body frame, from the previous sample
     quiet_run = 0
     for i in range(n):
         if i >= WIN:
             sl = slice(i - WIN + 1, i + 1)
             quiet = wn[sl].max() < STILL_GYRO_DPS and np.linalg.norm(a[sl].std(axis=0)) < STILL_ACC_STD_G
             quiet_run = quiet_run + 1 if quiet else 0
-            still[i] = quiet and (quiet_run >= QUIET_N or att.gravity_residual(a[sl].mean(axis=0)) < STILL_GRAV_G)
-        a_lin[i] = att.update(t[i], a[i], w[i], still=bool(still[i]))
-        euler[i] = att.euler_deg()
+            grav = 0.0 if up_body is None else float(np.linalg.norm(a[sl].mean(axis=0) - up_body))
+            still[i] = quiet and (quiet_run >= QUIET_N or grav < STILL_GRAV_G)
+        out = att.update(1000.0 * t[i], a[i], w[i])
+        up_body = out["R"][2]
+        a_lin[i] = rz @ out["a_linear0"]
+        euler[i] = np.degrees([out["roll"], out["pitch"], out["yaw0"]]) + [0.0, 0.0, yaw0_deg]
     # The detector is causal, so a still run starts WIN samples late: give it those back.
     for s0, s1 in segments(still):
         still[max(0, s0 - WIN):s0] = True

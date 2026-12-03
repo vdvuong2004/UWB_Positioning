@@ -1,7 +1,7 @@
 # UWB tracker: Kalman filter + bản đồ 2D
 
 Đọc khoảng cách từ tag (sketch `uwb_tag`) qua USB, lọc bằng
-Kalman (EKF) rồi vẽ vị trí tag lên bản đồ 2D theo thời gian thực.
+Kalman (EKF) kết hợp IMU của tag rồi vẽ vị trí tag lên bản đồ 2D theo thời gian thực.
 
 ## Cài đặt
 
@@ -28,17 +28,42 @@ Tag v3.0 tự bù và lọc IIR, nên khoảng cách nhận được đã bù s�
 python uwb_tracker.py --port COM6                 chạy trực tiếp từ board B
 python uwb_tracker.py --port COM6 --log run.txt   vừa chạy vừa lưu dữ liệu
 python uwb_tracker.py --replay run.txt            phát lại một lần đo đã lưu
-python uwb_tracker.py --simulate                  tag giả lập, không cần phần cứng
-thêm --imu                                         ghép IMU vào Kalman (tag v3.4+, xem dưới)
+python uwb_tracker.py --simulate                  tag giả lập (IMU + UWB + một đợt NLOS), không cần phần cứng
+thêm --raw                                         chỉ vẽ nghiệm least-squares thô, không EKF
+thêm --config anchors_walk.json                    bố trí anchor khác (mặc định anchors.json)
 thêm --fps 20                                      giảm tốc độ vẽ nếu máy yếu (mặc định 30)
 ```
 
+Khi chạy trực tiếp, bấm `f` trong cửa sổ bản đồ để đổi chu kỳ đo của tag.
+
 ## Trên bản đồ
 
-- Tam giác: anchor. Vòng tròn nét đứt: khoảng cách đo mới nhất tới anchor đó.
+- Tam giác: anchor. Vòng tròn: khoảng cách đo mới nhất tới anchor đó.
 - Chấm xám: nghiệm least-squares thô (chưa lọc).
-- Đường đỏ, chấm đỏ: quỹ đạo và vị trí sau Kalman. Elip đỏ: vùng tin cậy 2σ.
-- Góc trái: tọa độ, vận tốc, số khoảng cách được dùng hoặc bị loại, số lần khởi động lại bộ lọc.
+- Đường đỏ, chấm đỏ: quỹ đạo và vị trí sau EKF. Elip đỏ: vùng tin cậy 2σ. Vạch đỏ sẫm: hướng của tag (IMU).
+- Góc trái: chế độ (`UWB+IMU` / `UWB-ONLY`, `STILL (ZUPT)` / `MOVING`), tọa độ, vận tốc, tư thế và trạng thái căn
+  hướng, khoảng cách tới từng anchor, số mẫu IMU, số khoảng cách được dùng / bị loại, số lần khởi động lại, số ZUPT.
+
+## Thuật toán
+
+Chuỗi xử lý của giáo trình IMU, UWB thay cho GPS:
+IMU đã hiệu chuẩn → tư thế (`attitude_filter.py`: bộ lọc bù quaternion, gyro + trọng lực) → body sang world →
+trừ trọng lực → EKF dự đoán với gia tốc làm đầu vào (100 Hz) → cập nhật bằng từng khoảng cách UWB (`uwb_imu_ekf.py`).
+
+- Trạng thái 8 chiều `[x, y, vx, vy, d_yaw, b_ax, b_ay, b_gz]`: vị trí, vận tốc, độ lệch hướng giữa khung IMU và
+  bản đồ, bias gia tốc còn sót (trục x/y của tag), bias gyro z.
+- MPU6050 không có từ kế: hướng ban đầu tự căn bằng cách so quãng dịch chuyển của UWB với của IMU ở lần di chuyển
+  đầu tiên (`auto_align_yaw`), hoặc đặt sẵn bằng `initial_yaw_deg`. Trước khi căn xong, EKF chạy mô hình vận tốc không đổi.
+- Khoảng cách dùng giá trị `raw` rồi bù `scale·raw − bias_m` ngay trong script (`use_raw_range`): median/IIR/dead band
+  trên tag gây trễ và nhiễu tương quan, trái với giả thiết của Kalman.
+- Chống NLOS bất đối xứng: khoảng cách dài hơn dự đoán (bị che) thì được nới R hoặc bị loại; ngắn hơn hẳn thì loại,
+  trừ khi một anchor lặp lại ≥ 3 lần liền (bộ lọc đã trôi, anchor vừa có lại tín hiệu sạch).
+- Tag đứng yên (gia tốc ≈ 1 g, gyro nhỏ, 0.35 s) thì cập nhật vận tốc = 0 (ZUPT) và học bias gyro z.
+- Bộ lọc khởi tạo từ nghiệm least-squares đầu tiên; chỉ khởi động lại khi nhiều nghiệm sạch liên tiếp không khớp và
+  không còn 2 anchor nào đồng ý với bộ lọc.
+- Không có dòng IMU (tag cũ, IMU tắt): tự chuyển sang EKF chỉ UWB, mô hình vận tốc không đổi.
+- Chạy theo đồng hồ của tag (`t <ms>` trên dòng `DIST`, tag v3.4+), nên chạy trực tiếp, phát lại và `evaluate.py` cho
+  cùng một kết quả. Tag cũ không có `t`: dùng giờ máy tính nhận dòng.
 
 ## Tham số trong `anchors.json`
 
@@ -47,21 +72,28 @@ thêm --fps 20                                      giảm tốc độ vẽ nế
 | `x`, `y` | Vị trí anchor (m) |
 | `bias_m` | Sai lệch cố định của khoảng cách tới anchor đó (m), lấy từ phép đo ở khoảng cách đã biết: `bias = đo được - thật` |
 | `scale` | (Tùy chọn, mặc định 1) Hệ số tỉ lệ nếu hiệu chuẩn nhiều khoảng cách cho thấy sai số tăng theo khoảng cách. Tag tính `d = scale·d_đo − bias_m` |
-| `iir_alpha` | Hệ số bộ lọc IIR trên tag, 0–1. Nhỏ thì mượt nhưng trễ; 1 là không lọc. 0.1 ở khung 25 ms: nhiễu còn ~0.23 lần, trễ ~225 ms |
-| `range_sigma_m` | Độ nhiễu của một phép đo khoảng cách (std, khoảng 0.1 m) |
-| `accel_sigma_mps2` | Mức "linh hoạt" của tag: nhỏ thì đường mượt nhưng trễ, lớn thì bám nhanh nhưng rung. Tag đi bộ: 0.5; di chuyển nhanh, đổi hướng gắt: 1.0 |
+| `iir_alpha` | Hệ số bộ lọc IIR trên tag, 0–1. Nhỏ thì mượt nhưng trễ; 1 là không lọc. 0.1 ở khung 25 ms: nhiễu còn ~0.23 lần, trễ ~225 ms. Chỉ ảnh hưởng khoảng cách đã lọc (`use_raw_range: false`) |
+| `map_size_m` | Cạnh của khung bản đồ vuông (m); bỏ đi thì khung vừa các anchor |
 
-## Thuật toán
+Tham số bộ lọc có giá trị mặc định trong `DEFAULTS` của `uwb_tracker.py` (chỉnh trên `walk_los.txt`); ghi khóa cùng tên
+vào `anchors.json` để đổi:
 
-- EKF, trạng thái `[x, y, vx, vy]`, mô hình vận tốc không đổi.
-- Mỗi khoảng cách tới là một lần cập nhật riêng, nên không cần chờ đủ 3 anchor.
-- Khoảng cách lệch quá 3σ so với dự đoán thì bị loại (chống đo sai do vật cản / NLOS).
-- Bộ lọc được khởi tạo từ nghiệm least-squares đầu tiên. Nếu nhiều nghiệm sạch liên
-  tiếp không khớp với bộ lọc (bộ lọc "mất dấu"), nó được khởi tạo lại.
+| Tham số | Mặc định | Ý nghĩa |
+|---|---|---|
+| `range_sigma_m` | 0.12 | Nhiễu một phép đo khoảng cách (m) |
+| `accel_sigma_mps2` | 0.45 | Nhiễu gia tốc tuyến tính đưa vào dự đoán khi có IMU |
+| `accel_sigma_no_imu_mps2` | 0.80 | Độ "linh hoạt" của mô hình vận tốc không đổi khi không có IMU |
+| `gyro_z_sigma_radps` | 0.002 | Nhiễu gyro z (trôi hướng); 0.015 làm 5 s mất tín hiệu sai 165 cm thay vì 67 cm |
+| `gyro_bias_rw_radps` | 0.0005 | Tốc độ trôi của bias gyro z |
+| `accel_bias_rw_mps2` | 0.0015 | Tốc độ trôi của bias gia tốc |
+| `initial_yaw_deg` | null | Hướng trục x của tag so với trục x bản đồ lúc khởi động; null = tự căn |
+| `auto_align_yaw` | true | Tự căn hướng ban đầu |
+| `use_raw_range` | true | Dùng khoảng cách thô (bù trong script) thay vì khoảng cách đã lọc trên tag |
 
 ## Kiểm tra IMU trước khi ghép (`imu_check.py`)
 
 Làm theo thứ tự của giáo trình IMU: chưa đạt bước trừ trọng lực thì chưa tích phân, chưa ghép Kalman.
+Dùng cùng bộ lọc tư thế với tracker (`attitude_filter.py`).
 
 ```
 python imu_check.py --port COM6 --seconds 120 still.txt   ghi log từ tag rồi phân tích
@@ -75,30 +107,6 @@ python imu_check.py run.txt                               phân tích log có s�
   (vận tốc về 0 ở hai đầu) và in quãng đường để so với thước.
 - Phần timing in Δt thực tế của các dòng IMU (tag đọc IMU xen giữa các lần đo UWB nên có mẫu trễ).
 
-## Ghép IMU (`--imu`)
-
-Chuỗi xử lý của giáo trình, UWB thay cho GPS:
-IMU đã hiệu chuẩn → tư thế (bộ lọc bù gyro + trọng lực) → body sang world → trừ trọng lực →
-EKF dự đoán với gia tốc làm đầu vào (100 Hz) → cập nhật bằng khoảng cách UWB.
-
-- Trạng thái `[x, y, vx, vy, bx, by]`; `b` là bias gia tốc còn sót sau hiệu chuẩn (theo trục của tag).
-- Khoảng cách dùng giá trị `raw` rồi bù `scale·raw − bias_m` ngay trong script: median/IIR/dead band
-  trên tag gây trễ và nhiễu tương quan, trái với giả thiết của Kalman.
-- Khi IMU thấy tag đứng yên (gyro nhỏ, gia tốc đều và khớp trọng lực) thì cập nhật vận tốc = 0 (ZUPT),
-  nếu bộ lọc không phản đối; lúc đó cũng học thêm bias gyro còn sót.
-- Cần tag v3.4+ (`DIST ... t <ms>`), để khoảng cách và IMU cùng một đồng hồ.
-- Đường xám là EKF chỉ dùng UWB như trước, để so sánh.
-- MPU6050 không có từ kế nên yaw không có mốc tuyệt đối: `imu.yaw0_deg` là góc từ trục x của bản đồ
-  tới trục x của tag lúc bắt đầu, sau đó yaw đi theo gyro (sẽ trôi dần).
-
-| Tham số `imu` | Ý nghĩa |
-|---|---|
-| `yaw0_deg` | Hướng trục x của tag so với trục x bản đồ lúc khởi động (độ, ngược chiều kim đồng hồ) |
-| `accel_noise_mps2` | Nhiễu của gia tốc tuyến tính đưa vào dự đoán (cả sai số tư thế), khoảng 0.3–0.5 |
-| `bias_walk_mps2` | Tốc độ trôi của bias gia tốc, khoảng 0.02 |
-| `range_sigma_raw_m` | Nhiễu của khoảng cách thô (không qua lọc trên tag) dùng trong `--imu`, khoảng 0.3 |
-| `raw_median` | Lấy trung vị N khoảng cách thô gần nhất trước EKF (1 = tắt; thử trên log thật không giúp) |
-
 ## Hình và bảng cho báo cáo (`report_figures.py`)
 
 ```
@@ -110,50 +118,62 @@ nằm trong `anchors_walk.json`; `anchors.json` là bố trí đang dùng), khô
 quỹ đạo, sai số theo thời gian và CDF, mất UWB nhân tạo, sai số khoảng cách ở các góc, tác dụng của bộ lọc
 trên tag, liên kết vô tuyến, nhiễu và Δt của IMU, trôi khi tích phân thuần IMU, dead reckoning theo cạnh, HDOP.
 
-## Đánh giá offline (`evaluate.py`)
+## Hiệu chuẩn khoảng cách (`calibrate.py`)
 
-Phát lại một log qua cả hai bộ lọc (UWB-only và UWB+IMU) và so với quỹ đạo thật (đường gấp khúc theo mạch gạch):
-sai số tới quỹ đạo, sai số 2D ở các góc dừng, và các lần cắt UWB nhân tạo (một anchor / tất cả).
+1. Hiệu chuẩn từng cặp tag–anchor: tag đứng yên 40 s ở mỗi khoảng cách đo bằng thước (0,5–6 m, thẳng hàng, có tầm nhìn
+   thẳng), mỗi khoảng cách một log, liệt kê trong `pairs.csv` (`file,anchor,d`):
+
+```
+python uwb_tracker.py --port COM6 --config anchors_cal.json --log cal_pair/A1_1m.txt
+python calibrate.py cal_pair/pairs.csv --config anchors_cal.json --plot cal_pair --write anchors_cal.json
+python calibrate.py cal_pair/pairs.csv --config anchors_cal.json --into anchors_walk.json --write anchors_walk_cal.json
+```
+
+2. Kiểm chứng ở các điểm 2D đã biết (`points.csv`: `file,x,y`), không fit lại:
+
+```
+python calibrate.py cal_pts/points.csv --config anchors_cal.json --validate --plot cal_pts
+```
+
+Cho từng anchor: sai số khoảng cách thô theo khoảng cách thật, fit `bias` và `scale + bias`, RMS trên dữ liệu và RMS
+kiểm tra chéo bỏ-một-điểm (chọn mô hình theo con số này); với các điểm 2D còn có sai số vị trí trước/sau bù.
+`--validate` đánh giá hệ số đang có trong `--config` thay vì fit trên dữ liệu đó. `--into` ghi hệ số vào cấu hình của
+một log khác để `evaluate.py` đánh giá với hệ số độc lập.
+
+Lưu ý: giữ nguyên module trên mỗi ID anchor (bias thuộc về cặp module). Bias trôi ~10 cm giữa các ngày
+(12-01 so với 12-03), nên hiệu chuẩn lại trong cùng buổi với lần đo đánh giá. Đặt anchor ngang độ cao anten tag,
+nếu không thì dùng `--dz`. Dữ liệu mẫu: `cal_pair/` (tag v3.5, 12-01), `cal_v36/` (tag v3.6, 12-03, hệ số đang dùng);
+`clk_A*_1m.txt`: log tĩnh 1 m từng anchor để so `raw` với `rf`.
+
+## Đánh giá offline (`evaluate.py`, `evaluate_filter.py`)
+
+Phát lại một log qua tracker hai lần, có và không có dòng IMU (UWB+IMU và chỉ UWB), rồi so với quỹ đạo thật (đường gấp
+khúc theo mạch gạch): sai số tới quỹ đạo, sai số 2D ở các góc dừng, và các lần cắt UWB nhân tạo (một anchor / tất cả).
 
 ```
 python evaluate.py walk_los.txt --config anchors_walk.json --path "-0.6,-0.6 -3.6,-0.6 -3.6,0 -0.6,0 -0.6,-0.6" --plot run.png
+python evaluate_filter.py      mô phỏng có NLOS: least-squares / EKF chỉ UWB đời cũ / tracker không IMU / tracker có IMU
 ```
 
-Kết quả 2026-11-23 (walk_los, xe đẩy, có tầm nhìn thẳng, bias đã fit trên cùng log): UWB-only 12.2 cm,
-UWB+IMU 13.1 cm trung bình tới quỹ đạo; ở góc ~15 cm cả hai; UWB+IMU không khởi động lại lần nào (UWB-only 7).
-Chỉnh tham số fusion gần như không đổi kết quả: giới hạn nằm ở sai số khoảng cách UWB (bias, NLOS, anchor DWM1000).
+Kết quả 2026-12-02 (walk_los phiên 3, xe đẩy, có tầm nhìn thẳng; bias và tham số bộ lọc chỉnh trên cùng log nên lạc quan):
+tới quỹ đạo UWB+IMU trung bình 10.4 cm (RMS 13.6, 95% 27.3, max 48), chỉ UWB 11.0 cm; ở góc 12.5 / 14.5 cm; 0 lần
+khởi động lại. Mất anchor 2 trong 2 s: UWB+IMU 17.4 cm (95% 70 cm), kém chỉ UWB (8.4 cm): hướng còn trôi khi chỉ còn
+2 anchor. Bộ lọc cũ (EKF 6 trạng thái, đã bỏ) cho 13.0 cm trên cùng log.
 
-Xử lý trên tag (`uwb_tag` v3.0), mỗi khung cố định 25 ms (40 Hz):
-1. Đo cả 3 anchor. Gói trượt chỉ được thử lại khi khung còn đủ thời gian.
+Xử lý trên tag (`uwb_tag` v3.6), mỗi khung cố định 25 ms (40 Hz):
+1. Đo cả 3 anchor. Gói trượt chỉ được thử lại khi khung còn đủ thời gian. Khoảng cách thô dùng lệch xung
+   nhịp đã lọc thông thấp của anchor đó (`CLK_ALPHA`, lệnh `k`).
 2. Bù sai số: `d_bù = scale·d_đo − bias_m`.
 3. Trung vị 5 mẫu gần nhất (loại gai, số đo nhảy mức do phản xạ/NLOS).
 4. Lọc IIR bậc 1: `d_lọc[n] = alpha·d_trungvị[n] + (1 − alpha)·d_lọc[n−1]`. Giá trị lệch quá 0.5 m
    trong một khung bị bỏ; lệch 4 khung liên tiếp thì bộ lọc lấy luôn giá trị mới.
 5. Vùng chết ±2 cm: đầu ra chỉ đổi khi `d_lọc` ra khỏi ±2 cm quanh nó, nên tag đứng yên cho số ổn định.
-6. In `DIST <id> <d_lọc> m raw <d_đo>`. Mỗi 5 s, dòng `SPREAD` cho std của khoảng cách
+6. In `DIST <id> <d_lọc> m raw <d_đo> t <ms> rf <d_đo theo lệch xung nhịp từng lần>`. Mỗi 5 s, dòng `SPREAD` cho std của khoảng cách
    thô (`std`) và sau lọc (`filt std`); dòng `IIR` cho số gai bị bỏ và số khung bị vượt.
 
 Tag v3.0 không còn EKF (dòng `POS`); vị trí do EKF trên máy tính tính.
 
-Mô phỏng (tag đi chậm ~0.3 m/s, nhiễu 0.12 m, 3% đo sai): sai số RMS của EKF khoảng
-0.18 m, của least-squares thô khoảng 0.33 m.
 
-## UWB + IMU 8 trạng thái (`uwb_tracker_fusion.py`)
+## Chạy bộ lọc trên tag
 
-Bản thử nghiệm thứ hai của bộ lọc ghép, chạy độc lập với `uwb_tracker.py --imu`: tư thế bằng quaternion
-(`attitude_filter.py`), EKF 8 trạng thái `[x, y, vx, vy, d_yaw, b_ax, b_ay, b_gz]` (`uwb_imu_ekf.py`), tự căn hướng
-ban đầu, nới R cho khoảng cách NLOS, ZUPT. Tham số và bố trí anchor phòng lab nằm trong `anchors_lab.json`.
-
-```
-python uwb_tracker_fusion.py --port COM6 --config anchors_lab.json
-python uwb_tracker_fusion.py --replay lab_run1.txt --config anchors_lab.json
-python evaluate_filter.py                  mô phỏng, so sánh LS / EKF cũ / EKF mới / UWB+IMU
-```
-
-- Luôn chạy với `--config anchors_lab.json` (hoặc file có các khóa `gyro_z_sigma_radps`, `accel_sigma_mps2`, …):
-  với `anchors.json` script dùng tham số mặc định, và trên walk_los sai số trung bình là 21.5 cm thay vì 10.4 cm.
-- Khoảng cách được gắn thời điểm máy tính nhận dòng; script chưa dùng `t <ms>` của tag v3.4+ như `uwb_tracker.py --imu`.
-- Kết quả 2026-12-01 (walk_los phiên 3, bố trí `anchors_walk.json`, tham số `anchors_lab.json`): trung bình 10.4 cm,
-  RMS 13.7 cm, 95% 28.0 cm, lớn nhất 52 cm, 0 lần khởi động lại. Tham số được chỉnh trên chính log này nên kết quả lạc quan.
-  `lab_run1.txt` (tag v3.5, phòng lab, không có quỹ đạo thật): 2 phiên chạy hết, 0 lần khởi động lại.
-- `stm32_uwb_imu_ekf.hpp`: bản C++ (6 trạng thái, float) để chạy trên tag; chưa được đưa vào `uwb_tag`.
+`stm32_uwb_imu_ekf.hpp`: bản C++ (6 trạng thái, float) để chạy trên tag; chưa được đưa vào `uwb_tag`.

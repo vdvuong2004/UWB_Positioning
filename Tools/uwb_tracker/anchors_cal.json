@@ -1,0 +1,26 @@
+{
+  "_comment": "Calibration config (README, calibrate.py). Step 1 (pairs): positions unused, calibrate.py --write fills bias_m/scale. Step 2: set x, y to the 2D layout.",
+  "anchors": {
+    "1": {
+      "name": "Anchor 1 (DWM3000)",
+      "x": -4.2,
+      "y": 0.0,
+      "bias_m": 0.092
+    },
+    "2": {
+      "name": "Anchor 2 (DWM1000)",
+      "x": -2.4,
+      "y": 1.8,
+      "bias_m": 0.151
+    },
+    "3": {
+      "name": "Anchor 3 (DWM3000)",
+      "x": 0.0,
+      "y": 0.0,
+      "bias_m": 0.022,
+      "scale": 0.9657
+    }
+  },
+  "map_size_m": 6.0,
+  "iir_alpha": 0.1
+}

@@ -2,6 +2,7 @@
 Figures and tables for the thesis from the logged runs (no hardware needed).
 
     python report_figures.py            -> report/*.png + report/results.md
+    python report_figures.py --out DIR  -> DIR/*.png + DIR/results.md
 
 Uses walk_los.txt (cart pushed around the floor-tile rectangle, longest session) for the
 UWB and fusion results and pose.txt for the IMU at rest. The true path is the rectangle
@@ -27,7 +28,7 @@ import matplotlib  # noqa: E402
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-OUT = os.path.join(HERE, "report")
+OUT = sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else os.path.join(HERE, "report")
 WALK = os.path.join(HERE, "walk_los.txt")
 POSE = os.path.join(HERE, "pose.txt")
 PATH = np.array([[-0.6, -0.6], [-3.6, -0.6], [-3.6, 0.0], [-0.6, 0.0], [-0.6, -0.6]])
@@ -59,7 +60,7 @@ def save(fig, name):
     fig.tight_layout()
     fig.savefig(os.path.join(OUT, name))
     plt.close(fig)
-    print(f"  -> report/{name}")
+    print(f"  -> {os.path.join(OUT, name)}")
 
 
 def stats_row(e):
@@ -95,7 +96,8 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # Windows console is cp1252
     os.makedirs(OUT, exist_ok=True)
-    anchors, range_sigma, accel_sigma, _, _, imu_cfg = U.load_config(os.path.join(HERE, "anchors_walk.json"))
+    cfg = U.load_config(os.path.join(HERE, "anchors_walk.json"))
+    anchors = cfg["anchors"]
     sessions = E.load_sessions(WALK)
     k = int(np.argmax([len(s) for s in sessions]))
     events = sessions[k]
@@ -113,7 +115,7 @@ def main():
 
     # ---- 1. Tracks -------------------------------------------------------------------
     print("1. tracks")
-    F, W, ft, uw = E.run(events, anchors, range_sigma, accel_sigma, imu_cfg)
+    F, W, ft, uw = E.run(events, cfg)
     eW, eF = E.path_distance(W[:, 1:3], PATH), E.path_distance(F[:, 1:3], PATH)
     tt = F[:, 0] - F[0, 0]
 
@@ -171,7 +173,7 @@ def main():
         say(r)
     say()
     say(f"Khởi động lại bộ lọc (mất bám): chỉ UWB {uw.n_restarts} lần, UWB + IMU {ft.n_restarts} lần. "
-        f"Cập nhật vận tốc 0 (ZUPT): {ft.n_zupt}. Tag đứng yên {100 * F[:, 3].mean():.0f}% thời gian.")
+        f"Cập nhật vận tốc 0 (ZUPT): {ft.ekf.n_zupt}. Tag đứng yên {100 * F[:, 3].mean():.0f}% thời gian.")
     say()
 
     # ---- 2. Artificial outages ------------------------------------------------------
@@ -184,7 +186,7 @@ def main():
     res = {}
     for label, drop in ((f"Mất anchor {GAP_ANCHOR}", lambda t, a: a == GAP_ANCHOR and in_gap(t)),
                         ("Mất cả 3 anchor", lambda t, a: in_gap(t))):
-        Fg, Wg, _, _ = E.run(events, anchors, range_sigma, accel_sigma, imu_cfg, drop)
+        Fg, Wg, _, _ = E.run(events, cfg, drop)
         for name, X in (("Chỉ UWB", Wg), ("UWB + IMU", Fg)):
             inside, ends = [], []
             for a, b in gaps:
@@ -358,12 +360,13 @@ def main():
     # Not a clean b*t^2/2: the residual acceleration is not constant over the segment.
     say(f"Tích phân kép thuần IMU trong đoạn đứng yên dài nhất ({s['dur']:.0f} s): vị trí trôi "
         f"{100 * drift[np.searchsorted(ts, 1.0)]:.1f} cm sau 1 s, {100 * drift[np.searchsorted(ts, 5.0)]:.0f} cm sau 5 s, "
-        f"{100 * drift[-1]:.0f} cm sau {ts[-1]:.0f} s: gia tốc dư chỉ 0.01–0.04 m/s² sau hai lần tích phân đã thành sai số cỡ mét.")
+        f"{100 * drift[-1]:.0f} cm sau {ts[-1]:.0f} s: gia tốc dư trung bình chỉ "
+        f"{np.linalg.norm(r['a_lin'][i0:i1, :2], axis=1).mean():.3f} m/s² nhưng sai số vị trí tăng theo bình phương thời gian.")
     say()
 
     # ---- 5. IMU dead reckoning along the rectangle ---------------------------------
     print("5. dead reckoning")
-    rw = C.analyse(WALK, imu_cfg.get("yaw0_deg", 0.0))
+    rw = C.analyse(WALK, 0.0)
     mv = []
     for m in rw["moves"]:
         if not (t_lo <= m["t0"] and m["t1"] <= t_hi):
@@ -433,7 +436,7 @@ def main():
 
     with open(os.path.join(OUT, "results.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(md) + "\n")
-    print("  -> report/results.md")
+    print(f"  -> {os.path.join(OUT, 'results.md')}")
 
 
 if __name__ == "__main__":

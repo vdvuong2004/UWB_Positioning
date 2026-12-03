@@ -1,15 +1,9 @@
 """
-IMU Attitude & Linear Acceleration Pipeline for UWB_Positioning (MPU6050).
+Attitude of the tag's MPU6050: quaternion complementary (Mahony) filter.
 
-Implements the exact signal-processing chain from raw/calibrated IMU readings:
-  1. Unit conversion (g -> m/s^2, deg/s -> rad/s)
-  2. Stationary / Zero-Velocity (ZUPT) detection
-  3. 3D Quaternion Complementary (Mahony) Filter for Roll & Pitch
-     - Uses gyroscope for fast rotation tracking
-     - Uses accelerometer gravity vector to prevent Roll/Pitch drift
-     - Does NOT pull Yaw around World-Z (no false magnetometer assumptions)
-  4. Body-to-Level/World frame rotation R(q)
-  5. Gravity removal: a_linear = R(q) * a_body - [0, 0, g]^T
+The gyro is integrated; gravity corrects roll and pitch only. There is no magnetometer,
+so yaw is relative to the first sample (frame World0). Gives the rotation body -> World0,
+the acceleration without gravity, R(q) a_body - [0, 0, g], and a still detector for ZUPT.
 """
 
 import math
@@ -81,14 +75,8 @@ def quat_to_euler(q: np.ndarray):
 
 
 class AttitudeFilter:
-    """
-    3D Quaternion Complementary (Mahony) Attitude Estimator + ZUPT Detector.
-
-    Input from uwb_tag.ino v3.3+:
-      IMU <t_ms> <ax> <ay> <az> <gx> <gy> <gz>
-      where a is already 6-face calibrated in [g] (Z ~ +1g at rest flat),
-      and g is already startup-bias-removed in [deg/s].
-    """
+    """Input: IMU lines of uwb_tag, accel in g (6-face calibrated on the tag, Z = +1 g lying flat),
+    gyro in deg/s (startup bias removed on the tag)."""
 
     def __init__(self, kp_still: float = 2.0, kp_moving: float = 0.05, ki_still: float = 0.05, accel_gate_g: float = 0.15):
         self.kp_still = kp_still
@@ -113,9 +101,7 @@ class AttitudeFilter:
 
     def update(self, t_ms: float, accel_g, gyro_dps):
         """
-        Process one IMU sample.
-
-        Returns dict:
+        One IMU sample. Returns:
           dt: elapsed time (s) since previous IMU sample (0.0 on first sample)
           accel_ms2: calibrated body accel in m/s^2
           gyro_rad: gyro rate in rad/s (with fine residual bias removed)
@@ -136,11 +122,11 @@ class AttitudeFilter:
         else:
             dt = (t_ms - self.last_t_ms) * 1e-3
             if dt < 0.0 or dt > 0.5:
-                # Handle MCU reset / timer jump / long pause gracefully
+                # tag reset or gap
                 dt = 0.01
             self.last_t_ms = t_ms
 
-        # 1. Stationary detection (for ZUPT and slow fine gyro bias tracking)
+        # still detector
         a_norm_g = float(np.linalg.norm(a_g))
         g_norm_dps = float(np.linalg.norm(g_dps))
         if abs(a_norm_g - 1.0) < 0.04 and g_norm_dps < 2.5:
@@ -150,13 +136,13 @@ class AttitudeFilter:
         self.is_stationary = self.still_time >= 0.35
 
         if self.is_stationary and dt > 0.0:
-            # Track slow thermal gyro drift while tag is stationary
+            # slow gyro drift
             alpha_b = min(0.02, dt * 0.5)
             self.gyro_bias_est = (1.0 - alpha_b) * self.gyro_bias_est + alpha_b * g_rad_raw
 
         g_rad = g_rad_raw - self.gyro_bias_est
 
-        # 2. Initialize attitude from gravity on the first valid sample
+        # first sample: roll/pitch from gravity
         if self.q is None:
             if a_norm_g > 0.2:
                 roll0 = math.atan2(a_g[1], a_g[2])
@@ -180,19 +166,18 @@ class AttitudeFilter:
                 "wz_world": float((R @ g_rad)[2]),
             }
 
-        # 3. Gravity feedback for Roll/Pitch (strong when stationary, ultra-light when moving
-        #    so horizontal dynamic acceleration does NOT tilt Roll/Pitch and cancel linear accel!)
+        # Gravity correction: strong when still, weak when moving (walking accel would tilt the estimate).
         omega = g_rad.copy()
         if 0.2 < a_norm_g and abs(a_norm_g - 1.0) < self.accel_gate_g:
             a_unit = a_g / a_norm_g
             w, x, y, z = self.q
-            # Predicted gravity direction (+Z_world) expressed in Body frame: R^T * [0, 0, 1]
+            # gravity direction in the body frame, R^T [0 0 1]
             g_pred_body = np.array([
                 2.0 * (x * z - w * y),
                 2.0 * (y * z + w * x),
                 1.0 - 2.0 * (x * x + y * y),
             ], dtype=float)
-            # Cross-product error in Body frame (world Z error is identically 0 -> never corrupts yaw)
+            # the error has no world-Z part, so yaw is not touched
             err = np.cross(a_unit, g_pred_body)
             weight = max(0.0, 1.0 - abs(a_norm_g - 1.0) / self.accel_gate_g)
             if self.is_stationary:
@@ -201,7 +186,7 @@ class AttitudeFilter:
             else:
                 omega += (self.kp_moving * weight) * err + self.ki_still * self.e_int
 
-        # 4. Integrate quaternion using exact axis-angle delta-q
+        # integrate (axis-angle)
         if dt > 0.0:
             dtheta = omega * dt
             angle = float(np.linalg.norm(dtheta))
@@ -211,7 +196,7 @@ class AttitudeFilter:
                 dq = np.array([math.cos(half), dtheta[0] * s, dtheta[1] * s, dtheta[2] * s], dtype=float)
                 self.q = quat_normalize(quat_mul(self.q, dq))
 
-        # 5. Rotate acceleration Body -> World0 and remove gravity (+Z up)
+        # body -> World0, remove gravity (+Z up)
         R = quat_to_rotmat(self.q)
         a_world0 = R @ a_ms2
         a_linear0 = a_world0 - np.array([0.0, 0.0, GRAVITY])

@@ -1,14 +1,12 @@
 {
-  "_comment": "Keys are the anchor IDs (ANCHOR_ID in the anchor sketch, ANCHORS[] in uwb_tag). Positions in metres on the floor plan: measure them with a tape. bias_m is subtracted from every range of that anchor (antenna delay error): measured - true distance at a known spot. Optional per-anchor scale (default 1): the tag computes d = scale * d_measured - bias_m. iir_alpha: the tag's IIR coefficient (0..1, 1 = no filtering). map_size_m: side of the square map view in metres, centred on the anchors (remove it to fit the anchors).",
+  "_comment": "Keys are the anchor IDs (ANCHOR_ID in the anchor sketch, ANCHORS[] in uwb_tag). Positions in metres on the floor plan: measure them with a tape. The tag computes d = scale * d_measured - bias_m (scale optional, default 1; calibrate.py fits both). iir_alpha: the tag's IIR coefficient (0..1, 1 = no filtering). map_size_m: side of the square map view in metres (remove it to fit the anchors). Filter settings (range_sigma_m, accel_sigma_mps2, gyro_z_sigma_radps, ...) default to DEFAULTS in uwb_tracker.py; a key here overrides one. bias_m/scale: pair calibration 2026-12-03, tag v3.6 (cal_v36/).",
   "anchors": {
-    "1": {"name": "1: C (DWM3000)", "x": 4.7, "y": 4.8, "bias_m": 0.17},
-    "2": {"name": "2: A (DWM1000)", "x": 0.0, "y": 0.0, "bias_m": 0.0},
-    "3": {"name": "3: STM32 moi (DWM3000)", "x": 0.0, "y": 4.8, "bias_m": 0.03}
+    "1": {"name": "Anchor 1 (DWM3000)", "x": 0, "y": 2.93, "bias_m": 0.092},
+    "2": {"name": "Anchor 2 (DWM1000)", "x": -3.9, "y": -2.93, "bias_m": 0.151},
+    "3": {"name": "Anchor 3 (DWM3000)", "x": 3.9, "y": -2.93, "bias_m": 0.022, "scale": 0.9657}
   },
-  "map_size_m": 6.0,
-  "range_sigma_m": 0.12,
-  "accel_sigma_mps2": 0.5,
-  "iir_alpha": 0.1,
-  "imu": {"_comment": "uwb_tracker --imu only. yaw0_deg: angle from the map x axis to the tag's x axis at start (CCW).",
-          "yaw0_deg": 0.0, "accel_noise_mps2": 1.0, "bias_walk_mps2": 0.02, "range_sigma_raw_m": 0.3}
+  "_room": "Room 7.8 m (x) x 9.3 m (y); anchor 1 in the middle of the top 7.8 m wall, anchors 2 and 3 on the side walls.",
+  "room_m": {"x": [-3.9, 3.9], "y": [-6.37, 2.93]},
+  "map_size_m": 9.0,
+  "iir_alpha": 0.1
 }

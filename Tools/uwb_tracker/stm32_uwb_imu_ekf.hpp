@@ -1,13 +1,8 @@
-/**
- * @file stm32_uwb_imu_ekf.hpp
- * @brief Lightweight C++ header-only UWB + MPU6050 Sensor Fusion EKF (STM32F103 / Arduino).
- *
- * Matches the Python UwbImuEKF architecture so it can optionally run directly on
- * the STM32 tag (single-precision float, zero dynamic memory allocation):
- *   1. Complementary Tilt Filter (Roll / Pitch) + Gravity removal
- *   2. 6-state EKF: x = [px, py, vx, vy, yaw, b_gz]
- *   3. Tightly-coupled UWB range update with Asymmetric NLOS R-inflation
- *   4. Zero-Velocity Update (ZUPT) when stationary
+/*
+ * UWB + MPU6050 EKF for the tag (float, no heap). Reduced form of uwb_imu_ekf.py:
+ * complementary roll/pitch + gravity removal, 6 states [px, py, vx, vy, yaw, b_gz]
+ * (no accel bias, yaw absolute), the same NLOS weighting of ranges, ZUPT.
+ * Not used by uwb_tag yet.
  */
 
 #ifndef STM32_UWB_IMU_EKF_HPP
@@ -78,7 +73,7 @@ public:
     }
 
     /**
-     * @brief 100 Hz IMU Prediction step.
+     * @brief Prediction from one IMU sample (100 Hz).
      * @param ax_g, ay_g, az_g   Calibrated accel in [g] (from uwb_tag v3.3)
      * @param gx_dps, gy_dps, gz_dps  Calibrated gyro in [deg/s]
      * @param dt                 Elapsed time in seconds
@@ -101,7 +96,7 @@ public:
         float wy = gy_dps * DEG2RAD;
         float wz = gz_dps * DEG2RAD;
 
-        // 1. Complementary Filter for Roll & Pitch
+        // roll/pitch: complementary filter
         float roll_acc = atan2f(ay_g, az_g);
         float pitch_acc = atan2f(-ax_g, sqrtf(ay_g * ay_g + az_g * az_g));
 
@@ -120,7 +115,7 @@ public:
 
         if (!ekf_init) return;
 
-        // 2. Body -> Tilt-compensated horizontal frame + Gravity removal
+        // body -> level frame
         float cr = cosf(roll), sr = sinf(roll);
         float cp = cosf(pitch), sp = sinf(pitch);
 
@@ -128,10 +123,10 @@ public:
         // R_y(pitch) * R_x(roll) * a_body
         float a_lvl_x = cp * ax_m + sp * sr * ay_m + sp * cr * az_m;
         float a_lvl_y = cr * ay_m - sr * az_m;
-        // Vertical world yaw rate from body gyro
+        // yaw rate about the vertical
         float wz_lvl = -sp * wx + cp * sr * wy + cp * cr * wz;
 
-        // 3. Rotate horizontal accel into UWB Map frame via yaw = x[4]
+        // level -> map
         float cy = cosf(x[4]), sy = sinf(x[4]);
         float awx = cy * a_lvl_x - sy * a_lvl_y;
         float awy = sy * a_lvl_x + cy * a_lvl_y;
@@ -140,14 +135,12 @@ public:
         float dt3 = dt2 * dt;
         float dt4 = dt2 * dt2;
 
-        // State update
         x[0] += x[2] * dt + 0.5f * awx * dt2;
         x[1] += x[3] * dt + 0.5f * awy * dt2;
         x[2] += awx * dt;
         x[3] += awy * dt;
         x[4] = wrap_pi(x[4] + (wz_lvl - x[5]) * dt);
 
-        // Jacobian F (6x6)
         float F[6][6] = {{0}};
         for (int i = 0; i < 6; i++) F[i][i] = 1.0f;
         F[0][2] = dt;
@@ -188,7 +181,7 @@ public:
     }
 
     /**
-     * @brief Tightly-coupled UWB range update with NLOS R-inflation.
+     * @brief Range update with NLOS weighting (see uwb_imu_ekf.py).
      */
     bool update_range(float ax, float ay, float r_m, uint8_t anchor_idx = 0) {
         if (!ekf_init) return false;
@@ -216,7 +209,7 @@ public:
         } else {
             neg_streak[idx] = 0;
             if (y > 3.2f * sigma || y > 0.55f) {
-                return false;  // Clear NLOS blockage: hard-reject so 40 Hz stream doesn't accumulate bias
+                return false;  // NLOS: reject
             } else if (y > 2.0f * sigma) {
                 float ratio = y / (2.0f * sigma);
                 float inf = ratio * ratio * 4.0f;
@@ -247,7 +240,7 @@ public:
 
 private:
     void apply_zupt(float wz_lvl) {
-        // Zero velocity pseudo-update for vx (idx 2) and vy (idx 3)
+        // velocity = 0
         float r_v = 0.025f * 0.025f;
         for (int idx = 2; idx <= 3; idx++) {
             float y = 0.0f - x[idx];
@@ -262,7 +255,7 @@ private:
                 for (int j = 0; j < 6; j++) P[i][j] -= K[i] * P_row[j];
             }
         }
-        // Stationary gyro reading directly measures b_gz (idx 5)
+        // still: the gyro reads b_gz
         float r_g = 0.015f * 0.015f;
         float y = wz_lvl - x[5];
         float S = P[5][5] + r_g;
